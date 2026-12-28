@@ -17,6 +17,16 @@ Built with C++23, Lua 5.4 and sol2.</p>
   <img src="screens/atlas.png" alt="Atlas terminal preview" width="860">
 </p>
 
+## Installation
+
+Run in PowerShell on Windows x64.
+
+```powershell
+irm https://raw.githubusercontent.com/kyl8/atlas/main/install.ps1 | iex
+```
+
+The installer adds Atlas to your user PATH and enables PowerShell tab completion. Run the same command to update.
+
 ## Quick start
 
 ```powershell
