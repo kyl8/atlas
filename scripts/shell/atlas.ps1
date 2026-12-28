@@ -5,25 +5,30 @@ function global:atlas {
 
     $atlasNavigationFlags = @('-G', '-gs', '--go-session')
     $atlasNavigationFlag = @($atlasArguments | Where-Object { $atlasNavigationFlags -ccontains $_ })
-    if ($atlasArguments.Count -eq 0 -or @('project', 'p') -cnotcontains $atlasArguments[0] -or
-        $atlasNavigationFlag.Count -eq 0 -or $atlasArguments -ccontains '--help') {
+    $atlasDirectNavigation = $atlasArguments.Count -gt 0 -and $atlasArguments[0] -ceq 'cd'
+    if ($atlasArguments.Count -eq 0 -or
+        (-not $atlasDirectNavigation -and (@('project', 'p') -cnotcontains $atlasArguments[0] -or $atlasNavigationFlag.Count -eq 0)) -or
+        $atlasArguments -ccontains '--help' -or $atlasArguments -ccontains '-h' -or $atlasArguments -ccontains '-?') {
         & $atlasExecutable @atlasArguments
         $global:LASTEXITCODE = $LASTEXITCODE
         return
     }
 
     $atlasProject = $null
-    if ($atlasArguments.Count -eq 3) {
+    if ($atlasDirectNavigation -and $atlasArguments.Count -eq 2) {
+        $atlasProject = $atlasArguments[1]
+    }
+    elseif (-not $atlasDirectNavigation -and $atlasArguments.Count -eq 3) {
         if ($atlasNavigationFlags -ccontains $atlasArguments[2]) { $atlasProject = $atlasArguments[1] }
         elseif ($atlasNavigationFlags -ccontains $atlasArguments[1]) { $atlasProject = $atlasArguments[2] }
     }
-    elseif ($atlasArguments.Count -eq 4 -and $atlasArguments[1] -ceq 'open' -and
+    elseif (-not $atlasDirectNavigation -and $atlasArguments.Count -eq 4 -and $atlasArguments[1] -ceq 'open' -and
             $atlasNavigationFlags -ccontains $atlasArguments[3]) {
         $atlasProject = $atlasArguments[2]
     }
     if (-not $atlasProject -or $atlasProject.StartsWith('-')) {
         $global:LASTEXITCODE = 2
-        Write-Error 'Usage: atlas project <name> -gs' -ErrorAction Continue
+        Write-Error 'Usage: atlas cd <project> (legacy: atlas project <name> -gs)' -ErrorAction Continue
         return
     }
 

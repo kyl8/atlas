@@ -74,6 +74,23 @@ Result<std::filesystem::path> resolve_path(const std::string_view input) {
     return path;
 }
 
+Result<std::filesystem::path> executable_path() {
+    std::wstring buffer(512, L'\0');
+    for (;;) {
+        const auto written = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (written == 0) {
+            const auto code = GetLastError();
+            return std::unexpected(Error{ErrorKind::windows, "Could not locate Atlas executable",
+                                         win::error_message(code), code});
+        }
+        if (written < buffer.size() - 1) {
+            buffer.resize(written);
+            return std::filesystem::path(buffer);
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+}
+
 Result<std::filesystem::path> user_atlas_directory() {
     auto home = home_directory();
     if (!home) {

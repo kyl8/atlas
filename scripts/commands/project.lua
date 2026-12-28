@@ -347,6 +347,17 @@ atlas.completion.register("projects", function()
 end)
 
 atlas.command("project", handler, help)
+atlas.command("cd", function(args)
+    if #args ~= 1 then ui.error("Usage: atlas cd <project>"); return 2 end
+    return handler({"path", args[1]})
+end, {
+    description="Change to a registered project with the PowerShell integration",
+    category="Navigation",
+    usage="atlas cd <project>",
+    details="The Atlas PowerShell wrapper changes the current directory. Without the wrapper, prints the project path; Atlas cannot change its parent shell's directory.",
+    arguments={{name="project", description="Registered project name.", completion="projects"}},
+    examples={{"atlas cd atlas", "Change this PowerShell session to the atlas project."}}
+})
 atlas.command("projects", function(args)
     local values = { "list" }
     for _, arg in ipairs(args) do values[#values + 1] = arg end

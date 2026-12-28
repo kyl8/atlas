@@ -78,7 +78,7 @@ std::size_t Ui::width() const noexcept { return terminal_.capabilities(Stream::o
 bool Ui::unicode() const noexcept { return terminal_.capabilities(Stream::output).unicode; }
 bool Ui::color() const noexcept { return terminal_.capabilities(Stream::output).color != ColorLevel::none; }
 std::size_t Ui::height() const noexcept { return terminal_.capabilities(Stream::output).height; }
-const Capabilities& Ui::capabilities() const noexcept { return terminal_.capabilities(Stream::output); }
+Capabilities Ui::capabilities() const noexcept { return terminal_.capabilities(Stream::output); }
 bool Ui::interactive() const noexcept {
     const auto& caps = terminal_.capabilities(Stream::output);
     return human() && !quiet() && caps.is_tty && caps.vt && caps.interactive_input;
@@ -420,10 +420,12 @@ std::optional<std::string> Ui::prompt(const std::string_view label) {
 }
 
 std::unique_ptr<Spinner> Ui::spinner(std::string message) {
+    if (interactive_progress()) terminal_.write(Stream::output, {}, true);
     return std::make_unique<Spinner>(*this, std::move(message));
 }
 
 std::unique_ptr<Progress> Ui::progress(std::string message) {
+    if (interactive_progress()) terminal_.write(Stream::output, {}, true);
     return std::make_unique<Progress>(*this, std::move(message));
 }
 
@@ -486,6 +488,19 @@ void Progress::set_speed(const double bytes_per_second) {
     render(false);
 }
 
+void Progress::update(const std::uint64_t current, const std::uint64_t total,
+                      const double bytes_per_second, const std::string_view label,
+                      const bool estimated, const std::optional<double> eta) {
+    current_ = current;
+    total_ = total;
+    speed_ = std::isfinite(bytes_per_second) && bytes_per_second > 0 && bytes_per_second < 1e18
+        ? bytes_per_second : 0;
+    message_ = sanitize_text(label);
+    estimated_ = estimated;
+    eta_ = eta && std::isfinite(*eta) && *eta >= 0 && *eta < 1e8 ? eta : std::nullopt;
+    render(false);
+}
+
 void Progress::render(const bool force) {
     if (!ui_.interactive_progress() || finished_) return;
     const auto now = std::chrono::steady_clock::now();
@@ -499,7 +514,7 @@ void Progress::render(const bool force) {
     const auto ratio = (std::min)(1.0, static_cast<double>(current_) / static_cast<double>(total_));
     const auto available = ui_.width() > 4 ? ui_.width() - 4 : 1;
     const auto label = ellipsize(sanitize_text(message_), (std::min)(std::size_t{22}, available / 3));
-    const auto bar_width = (std::min)(std::size_t{24}, available > display_width(label) + 10
+    const auto bar_width = (std::min)(available < 60 ? std::size_t{8} : std::size_t{24}, available > display_width(label) + 10
         ? available - display_width(label) - 10 : std::size_t{1});
     const auto filled = static_cast<std::size_t>(std::round(ratio * bar_width));
     const auto full = ui_.unicode() ? "█" : "#";
@@ -508,20 +523,29 @@ void Progress::render(const bool force) {
     for (std::size_t index = 0; index < filled; ++index) bar += full;
     std::string remainder;
     for (std::size_t index = filled; index < bar_width; ++index) remainder += empty;
+    const auto percentage = std::string(estimated_ ? "~" : "") +
+        std::to_string(static_cast<int>(ratio * 100.0)) + "%";
     std::string line = ui_.render(label, StyleToken::primary, Stream::error) + "  " +
         ui_.render(bar, StyleToken::progress_filled, Stream::error) +
         ui_.render(remainder, StyleToken::progress_empty, Stream::error) + "  " +
-        ui_.render(std::to_string(static_cast<int>(ratio * 100.0)) + "%", StyleToken::number, Stream::error);
-    auto used = display_width(label) + bar_width + 9;
+        ui_.render(percentage, StyleToken::number, Stream::error);
+    auto used = display_width(label) + bar_width + 4 + display_width(percentage);
     const auto append = [&](const std::string& text) {
         const auto length = display_width(text) + 2;
         if (used + length <= available) { line += "  " + text; used += length; }
     };
-    append(format_filesize(current_) + " / " + format_filesize(total_));
+    auto current_size = format_filesize(current_);
+    const auto total_size = format_filesize(total_);
+    if (available < 60) {
+        const auto unit = current_size.find_last_of(' ');
+        if (unit != std::string::npos && total_size.ends_with(current_size.substr(unit)))
+            current_size.resize(unit);
+    }
+    append(current_size + (available < 60 ? "/" : " / ") + (estimated_ ? "~" : "") + total_size);
     if (speed_ > 0.0) {
         append(format_filesize(static_cast<std::uint64_t>(speed_)) + "/s");
         if (current_ < total_) {
-            const auto eta = std::chrono::duration<double>((total_ - current_) / speed_);
+            const auto eta = std::chrono::duration<double>(eta_.value_or((total_ - current_) / speed_));
             if (eta.count() < 1e8) append("ETA " + format_duration(std::chrono::duration_cast<std::chrono::nanoseconds>(eta)));
         }
     }

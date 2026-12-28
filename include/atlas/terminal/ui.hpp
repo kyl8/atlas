@@ -101,7 +101,7 @@ public:
     [[nodiscard]] bool interactive() const noexcept;
     [[nodiscard]] std::size_t height() const noexcept;
     [[nodiscard]] bool color() const noexcept;
-    [[nodiscard]] const Capabilities& capabilities() const noexcept;
+    [[nodiscard]] Capabilities capabilities() const noexcept;
     [[nodiscard]] const Theme& theme() const noexcept { return theme_; }
     [[nodiscard]] const OutputOptions& options() const noexcept { return options_; }
     void set_theme(Theme theme);
@@ -175,6 +175,8 @@ public:
     void set_total(std::uint64_t total);
     void set_current(std::uint64_t current);
     void set_speed(double bytes_per_second);
+    void update(std::uint64_t current, std::uint64_t total, double bytes_per_second,
+                std::string_view label, bool estimated = false, std::optional<double> eta = std::nullopt);
     void finish(std::string_view message = {});
 
 private:
@@ -184,6 +186,8 @@ private:
     std::uint64_t total_{};
     std::uint64_t current_{};
     double speed_{};
+    bool estimated_{};
+    std::optional<double> eta_;
     bool finished_{};
     std::chrono::steady_clock::time_point last_render_{};
 };

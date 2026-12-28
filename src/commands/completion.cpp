@@ -6,6 +6,7 @@
 #include "atlas/terminal/ui.hpp"
 #include "atlas/terminal/formatter.hpp"
 
+#include <ShlObj.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -17,6 +18,12 @@ constexpr std::string_view powershell_script = R"PS(# Atlas shell completion. Ge
 $script:AtlasCompletionExecutable = @(Get-Command atlas.exe -CommandType Application -ErrorAction SilentlyContinue)[0].Source
 if (-not $script:AtlasCompletionExecutable) {
     $script:AtlasCompletionExecutable = @(Get-Command atlas -CommandType Application -ErrorAction SilentlyContinue)[0].Source
+}
+
+if ($script:AtlasCompletionExecutable) {
+    $atlasShell = Join-Path (Split-Path (Split-Path $script:AtlasCompletionExecutable)) 'share\atlas\shell\atlas.ps1'
+    if (Test-Path -LiteralPath $atlasShell -PathType Leaf) { . $atlasShell }
+    $env:ATLAS_POWERSHELL_EXE = $script:AtlasCompletionExecutable
 }
 
 function script:ConvertTo-AtlasAnsiStyle {
@@ -156,7 +163,7 @@ if ($script:AtlasCompletionExecutable) {
     }
 }
 
-if (Get-Module PSReadLine -ErrorAction SilentlyContinue) {
+if ($env:ATLAS_PS_STYLE -eq '1' -and (Get-Module PSReadLine -ErrorAction SilentlyContinue)) {
     try {
         Set-PSReadLineKeyHandler -Key Tab -Function MenuComplete
         Set-PSReadLineKeyHandler -Chord Shift+Tab -Function TabCompletePrevious
@@ -167,7 +174,7 @@ if (Get-Module PSReadLine -ErrorAction SilentlyContinue) {
 # Live prediction shares the registry snapshot with Tab completion and stays in-process.
 $atlasInteractiveConsole = $Host.Name -eq 'ConsoleHost' -and
     -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
-if ($atlasInteractiveConsole -and $PSVersionTable.PSVersion -ge [version]'7.2') {
+if ($env:ATLAS_PS_PREDICTION -eq '1' -and $atlasInteractiveConsole -and $PSVersionTable.PSVersion -ge [version]'7.2') {
     try {
         Initialize-AtlasPredictionCache
         if (-not ('Atlas.PowerShell.AtlasPredictor' -as [type])) {
@@ -370,81 +377,132 @@ Status save(const std::filesystem::path& path, const std::string_view contents) 
 Result<std::vector<std::filesystem::path>> powershell_profiles() {
     auto documents = win::resolve_path("~/Documents");
     if (!documents) return std::unexpected(documents.error());
+    PWSTR known = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &known))) {
+        const auto current = win::user_atlas_directory();
+        const bool real_profile = current && current->parent_path() == std::filesystem::path(known);
+        CoTaskMemFree(known);
+        if (real_profile && SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &known))) {
+            *documents = known;
+            CoTaskMemFree(known);
+        }
+    }
     return std::vector{
         *documents / L"WindowsPowerShell" / L"profile.ps1",
         *documents / L"PowerShell" / L"profile.ps1",
     };
 }
 
-std::string load_line(const std::filesystem::path& managed) {
+std::string quoted_path(const std::filesystem::path& managed) {
     auto path = win::narrow(managed.native()).value_or("");
     std::string escaped;
     for (const char character : path) {
         escaped.push_back(character);
         if (character == '\'') escaped.push_back('\'');
     }
-    return ". '" + escaped + "' # Atlas completion";
+    return "'" + escaped + "'";
 }
 
-Status install_powershell(cli::CommandContext& context) {
+constexpr std::string_view marker = R"(. "$env:USERPROFILE\.atlas\completion\atlas.ps1" # Atlas completion)";
+
+Result<std::string> edit_profile(const std::string& original, const std::filesystem::path& managed, bool install) {
+    // Preserve the BOM and byte order of profiles created by Windows PowerShell.
+    const bool little = original.starts_with("\xff\xfe");
+    const bool big = original.starts_with("\xfe\xff");
+    const bool wide = little || big;
+    const auto bom = wide ? 2u : original.starts_with("\xef\xbb\xbf") ? 3u : 0u;
+    auto contents = original.substr(bom);
+    if (wide) {
+        if (contents.size() % 2) return std::unexpected(Error{ErrorKind::io, "Invalid UTF-16 PowerShell profile"});
+        std::wstring units;
+        for (std::size_t i = 0; i < contents.size(); i += 2) {
+            const auto lo = static_cast<unsigned char>(contents[i + (big ? 1 : 0)]);
+            const auto hi = static_cast<unsigned char>(contents[i + (big ? 0 : 1)]);
+            units.push_back(static_cast<wchar_t>(lo | (hi << 8)));
+        }
+        auto decoded = win::narrow(units);
+        if (!decoded) return std::unexpected(decoded.error());
+        contents = std::move(*decoded);
+    }
+    if (contents.contains('\0')) return std::unexpected(Error{ErrorKind::io, "Unsupported PowerShell profile encoding"});
+    const auto legacy = ". " + quoted_path(managed) + " # Atlas completion";
+    std::string output;
+    bool found = false;
+    for (std::size_t pos = 0; pos < contents.size();) {
+        auto end = contents.find('\n', pos);
+        end = end == std::string::npos ? contents.size() : end + 1;
+        auto line = std::string_view(contents).substr(pos, end - pos);
+        while (line.ends_with('\n') || line.ends_with('\r')) line.remove_suffix(1);
+        const bool ours = line == marker || line == legacy;
+        if (!ours || (install && !found)) output.append(contents, pos, end - pos);
+        found |= ours;
+        pos = end;
+    }
+    if (install && !found) {
+        if (!output.empty() && output.back() != '\n') output += "\r\n";
+        output += marker;
+        output += "\r\n";
+    }
+    if (output == contents) return original;
+    std::string encoded = original.substr(0, bom);
+    if (!wide) return encoded + output;
+    auto units = win::widen(output);
+    if (!units) return std::unexpected(units.error());
+    for (const auto unit : *units) {
+        encoded += static_cast<char>(big ? unit >> 8 : unit & 0xff);
+        encoded += static_cast<char>(big ? unit & 0xff : unit >> 8);
+    }
+    return encoded;
+}
+
+Status configure_powershell(cli::CommandContext& context, bool install) {
     auto directory = win::user_atlas_directory();
     if (!directory) return std::unexpected(directory.error());
     const auto managed = *directory / L"completion" / L"atlas.ps1";
-    // PowerShell 5.1 needs a BOM to read this generated script as UTF-8.
-    const auto managed_script = std::string{"\xEF\xBB\xBF"} + std::string{powershell_script};
-    if (auto written = save(managed, managed_script); !written) return written;
     auto profiles = powershell_profiles();
     if (!profiles) return std::unexpected(profiles.error());
-    const auto marker = load_line(managed);
-    for (const auto& profile : *profiles) {
-        std::string contents;
-        std::error_code error;
-        if (std::filesystem::exists(profile, error)) {
-            auto source = read(profile);
-            if (!source) return std::unexpected(source.error());
-            contents = std::move(*source);
-        }
-        if (contents.find(marker) != std::string::npos) continue;
-        if (!contents.empty() && contents.back() != '\n') contents.push_back('\n');
-        contents += marker + "\n";
-        if (auto written = save(profile, contents); !written) return written;
-    }
-    context.ui.success("PowerShell completion installed");
-    context.ui.info("Open a new PowerShell tab, or run: . $PROFILE");
-    return {};
-}
-
-Status uninstall_powershell(cli::CommandContext& context) {
-    auto directory = win::user_atlas_directory();
-    if (!directory) return std::unexpected(directory.error());
-    const auto managed = *directory / L"completion" / L"atlas.ps1";
-    const auto marker = load_line(managed);
-    auto profiles = powershell_profiles();
-    if (!profiles) return std::unexpected(profiles.error());
-    for (const auto& profile : *profiles) {
-        std::error_code error;
-        if (!std::filesystem::exists(profile, error)) continue;
-        auto source = read(profile);
-        if (!source) return std::unexpected(source.error());
-        std::string output;
-        std::size_t position = 0;
-        while (position < source->size()) {
-            const auto end = source->find('\n', position);
-            const auto length = end == std::string::npos ? source->size() - position : end - position + 1;
-            auto line = source->substr(position, length);
-            while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
-            if (line != marker) output.append(source->substr(position, length));
-            if (end == std::string::npos) break;
-            position = end + 1;
-        }
-        if (output != *source) {
-            if (auto written = save(profile, output); !written) return written;
-        }
-    }
+    struct Change { std::filesystem::path path; std::string before, after; };
+    std::vector<Change> changes;
     std::error_code error;
-    std::filesystem::remove(managed, error);
-    if (error) return std::unexpected(Error{ErrorKind::io, "Could not remove managed completion script", error.message()});
-    context.ui.success("PowerShell completion removed");
+    for (const auto& profile : *profiles) {
+        const bool exists = std::filesystem::exists(profile, error);
+        if (error) return std::unexpected(Error{ErrorKind::io, "Could not inspect profile", error.message()});
+        if (!exists && !install) continue;
+        auto before = exists ? read(profile) : Result<std::string>("");
+        if (!before) return std::unexpected(before.error());
+        auto after = edit_profile(*before, managed, install);
+        if (!after) return std::unexpected(after.error());
+        if (*before != *after) changes.push_back({profile, std::move(*before), std::move(*after)});
+    }
+    if (install) {
+        auto executable = win::executable_path();
+        if (!executable) return std::unexpected(executable.error());
+        auto script = std::string("\xef\xbb\xbf$atlasBin = ") + quoted_path(executable->parent_path()) +
+            R"PS(
+if ((Test-Path -LiteralPath (Join-Path $atlasBin 'atlas.exe')) -and ($env:Path -split ';')[0] -ne $atlasBin) {
+    $env:Path = (@($atlasBin) + @($env:Path -split ';' | Where-Object { $_ -ne $atlasBin })) -join ';'
+}
+)PS" + std::string(powershell_script);
+        if (auto written = save(managed, script); !written) return written;
+    }
+    for (std::size_t i = 0; i < changes.size(); ++i) {
+        const auto& change = changes[i];
+        std::filesystem::create_directories(change.path.parent_path(), error);
+        auto result = error ? Status(std::unexpected(Error{ErrorKind::io, "Cannot create profile directory", error.message()}))
+                            : win::write_atomic(change.path, change.after, change.before);
+        if (!result) {
+            while (i) {
+                const auto& prior = changes[--i];
+                static_cast<void>(win::write_atomic(prior.path, prior.before, prior.after));
+            }
+            return result;
+        }
+    }
+    if (!install) {
+        std::filesystem::remove(managed, error);
+        if (error) return std::unexpected(Error{ErrorKind::io, "Could not remove managed completion script", error.message()});
+    }
+    context.ui.success(install ? "PowerShell completion installed" : "PowerShell completion removed");
     return {};
 }
 
@@ -456,12 +514,12 @@ Result<int> completion_command(cli::CommandContext& context, const std::span<con
     if (arguments[0] == "zsh" && arguments.size() == 1) { context.ui.data(zsh_script); return 0; }
     if (arguments[0] == "fish" && arguments.size() == 1) { context.ui.data(fish_script); return 0; }
     if (arguments[0] == "install" && arguments.size() == 2 && arguments[1] == "powershell") {
-        auto installed = install_powershell(context);
+        auto installed = configure_powershell(context, true);
         if (!installed) return std::unexpected(installed.error());
         return 0;
     }
     if (arguments[0] == "uninstall" && arguments.size() == 2 && arguments[1] == "powershell") {
-        auto removed = uninstall_powershell(context);
+        auto removed = configure_powershell(context, false);
         if (!removed) return std::unexpected(removed.error());
         return 0;
     }
@@ -469,8 +527,7 @@ Result<int> completion_command(cli::CommandContext& context, const std::span<con
         auto directory = win::user_atlas_directory();
         if (!directory) return std::unexpected(directory.error());
         const auto managed = *directory / L"completion" / L"atlas.ps1";
-        std::error_code error;
-        const auto installed = std::filesystem::is_regular_file(managed, error);
+        const bool installed = powershell_installed(managed);
         if (context.ui.json()) {
             context.ui.data(std::string("{\"powershell\":{\"installed\":") + (installed ? "true" : "false") +
                 ",\"script\":\"" + terminal::json_escape(win::narrow(managed.native()).value_or("")) + "\"}}\n");
@@ -491,12 +548,26 @@ Result<int> completion_command(cli::CommandContext& context, const std::span<con
 
 } // namespace
 
+bool powershell_installed(const std::filesystem::path& managed) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(managed, error)) return false;
+    auto profiles = powershell_profiles();
+    if (!profiles) return false;
+    for (const auto& profile : *profiles) {
+        auto source = read(profile);
+        if (!source) return false;
+        auto removed = edit_profile(*source, managed, false);
+        if (!removed || *removed == *source) return false;
+    }
+    return true;
+}
+
 Status register_completion_command(cli::Registry& registry) {
     return registry.add({
         "completion",
         "Generate and install shell-native Atlas autocomplete",
         "atlas completion <powershell|bash|zsh|fish|install|uninstall|status>",
-        {"completions"},
+        {"completions", "c"},
         completion_command,
         {
             "Shell adapters stay thin and query the Atlas Completion Engine for contextual commands, flags, themes, projects, tools, and Lua metadata.",

@@ -30,20 +30,22 @@ struct RenderedArt {
 
 std::string reserve_image_rows(const std::size_t rows) {
     // Scroll before saving the cursor so the image and text start on the same row.
-    return std::string(rows, '\n') + "\x1b[" + std::to_string(rows) + 'F';
+    return std::string(rows, '\n') + "\x1b[" + std::to_string(rows) + "F";
 }
 
 std::size_t automatic_art_width(const Ui& ui, const std::size_t columns) {
-    return ui.width() > 54
-        ? (std::min)((std::min)(std::size_t{56}, ui.width() - 50), columns)
+    return ui.width() > 72
+        ? (std::min)((std::min)(std::size_t{56}, ui.width() - 72), columns)
         : (std::min)(std::size_t{32}, columns);
 }
 
 RenderedArt art_content(Ui& ui, const std::size_t columns,
-                        const std::optional<std::size_t> matched_height = std::nullopt) {
+                        const std::optional<std::size_t> matched_height = std::nullopt,
+                        const bool stacked = false) {
     const auto& art = ui.theme().art;
     if (art.kind == ArtKind::none) return {};
-    const auto automatic_width = automatic_art_width(ui, columns);
+    const auto automatic_width = stacked ? (std::min)(std::size_t{40}, columns)
+                                         : automatic_art_width(ui, columns);
     const auto automatic_height = matched_height
         ? std::clamp(*matched_height, std::size_t{4}, std::size_t{32})
         : (std::min)(std::size_t{24}, (std::max)(std::size_t{6}, ui.height() * 3 / 5));
@@ -59,6 +61,10 @@ RenderedArt art_content(Ui& ui, const std::size_t columns,
             if (art.width_configured) options.width = width;
             if (art.height_configured) options.height = art.height;
         }
+        // Cursor-up cannot reach rows that have already left the viewport.
+        const auto visible_rows = ui.height() > 1 ? ui.height() - 1 : 1;
+        options.max_height = (std::min)(options.max_height, visible_rows);
+        if (options.height) options.height = (std::min)(*options.height, visible_rows);
         auto image = render_image(ui, art.source, options);
         if (image) return {std::move(image->lines), std::move(image->sixel), image->width, image->height};
         ui.warning(image.error().message + "; using the Atlas logo");
@@ -140,20 +146,27 @@ void Ui::identity(const Identity& value) {
         for (const auto& [label, text] : value.facts) data_line(label + "\t" + text);
         return;
     }
-    const auto requested_art_width = theme_.art.automatic_size ? std::size_t{24} : theme_.art.width;
-    const bool room_for_art = width() >= requested_art_width + 46 || height() >= 32;
+    const bool image_art = theme_.art.kind == ArtKind::image;
+    const auto requested_art_width = theme_.art.automatic_size
+        ? (image_art ? std::size_t{32} : std::size_t{24}) : theme_.art.width;
+    const auto minimum_content_width = image_art ? std::size_t{64} : std::size_t{38};
+    const auto minimum_side_width = requested_art_width + minimum_content_width + 8;
+    const bool room_for_art = theme_.art.kind != ArtKind::none && width() >= 8;
+    const bool stacked_art = width() < minimum_side_width;
+    const auto stacked_height = std::clamp(height() / 3, std::size_t{4}, std::size_t{12});
     const auto available_columns = width() > 6 ? width() - 6 : 1;
-    const bool delayed_auto_image = room_for_art && theme_.art.kind == ArtKind::image &&
+    const bool delayed_auto_image = room_for_art && !stacked_art && image_art &&
         theme_.art.automatic_size &&
         width() >= automatic_art_width(*this, available_columns) + 46;
     auto art = delayed_auto_image
         ? RenderedArt{{}, {}, automatic_art_width(*this, available_columns), 1}
-        : room_for_art ? art_content(*this, available_columns) : RenderedArt{};
+        : room_for_art ? art_content(*this, available_columns,
+            stacked_art ? std::optional{stacked_height} : std::nullopt, stacked_art) : RenderedArt{};
     auto art_width = art.width;
-    auto side_by_side = art.height != 0 && width() >= art_width + 46;
+    auto side_by_side = !stacked_art && art.height != 0 && width() >= art_width + 46;
     const auto content_margin = delayed_auto_image || !art.sixel.empty()
         ? std::size_t{7} : std::size_t{8};
-    const auto content_width = side_by_side ? width() - art_width - content_margin : width() - 4;
+    const auto content_width = side_by_side ? width() - art_width - content_margin : (width() > 4 ? width() - 4 : 1);
     std::vector<std::string> content;
     content.push_back(render(ellipsize(value.title, content_width), StyleToken::heading, Stream::output));
     for (const auto& line : wrap_text(value.subtitle, content_width)) {
@@ -165,7 +178,7 @@ void Ui::identity(const Identity& value) {
     label_width = (std::min)(label_width, content_width / 3);
     for (const auto& [label, text] : value.facts) {
         content.push_back(render(pad(label, label_width), StyleToken::muted, Stream::output) + "  " +
-            render(ellipsize(sanitize_text(text), content_width - label_width - 2),
+            render(ellipsize(sanitize_text(text), content_width > label_width + 2 ? content_width - label_width - 2 : 1),
                    label == "Theme" ? StyleToken::highlight : StyleToken::primary, Stream::output));
     }
     const auto palette = value.show_palette ? palette_line(content_width) : std::string{};
@@ -239,14 +252,14 @@ void Ui::identity(const Identity& value) {
             }
         }
     } else {
-        // Small consoles keep the information; a large illustration never dominates the screen.
-        if (height() >= 32 && art.height != 0) {
+        if (art.height != 0) {
+            const auto indent = width() > art.width ? (width() - art.width) / 2 : 0;
             if (!art.sixel.empty()) {
                 output += reserve_image_rows(art.height);
-                output += "\x1b[s  " + art.sixel + "\x1b[u";
+                output += "\x1b[s\x1b[" + std::to_string(indent + 1) + 'G' + art.sixel + "\x1b[u";
                 output.append(art.height, '\n');
             } else {
-                for (const auto& line : art.lines) output += "  " + line + "\n";
+                for (const auto& line : art.lines) output += std::string(indent, ' ') + line + "\n";
             }
             output += '\n';
         }

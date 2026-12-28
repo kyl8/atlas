@@ -89,25 +89,25 @@ std::string lowercase(std::string value) {
     return value;
 }
 
-struct HelpInput {
+struct ScreenInput {
     Ui& ui;
     HANDLE input{GetStdHandle(STD_INPUT_HANDLE)};
     DWORD mode{};
     bool active{};
-    explicit HelpInput(Ui& target) : ui(target) {
+    explicit ScreenInput(Ui& target) : ui(target) {
         active = GetConsoleMode(input, &mode) &&
             SetConsoleMode(input, (mode | ENABLE_WINDOW_INPUT) &
                 ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE));
         if (active) ui.screen(true);
     }
-    ~HelpInput() {
+    ~ScreenInput() {
         if (active) { ui.screen(false); SetConsoleMode(input, mode); }
     }
 };
 
 // The browser stays small; command names and details come from the registry.
 bool browse_help(Ui& ui, const cli::Registry& registry) {
-    HelpInput session(ui);
+    ScreenInput session(ui);
     if (!session.active) return false;
     const auto global_options = global_help();
     std::string query;
@@ -116,7 +116,9 @@ bool browse_help(Ui& ui, const cli::Registry& registry) {
     for (;;) {
         ui.refresh_size();
         const auto width = ui.width() > 6 ? ui.width() - 6 : 1;
-        const auto rows = ui.height() > 11 ? (ui.height() - 10) / 2 * 2 : 2;
+        const bool compact = ui.height() < 14;
+        const auto rows = compact ? (std::max)(std::size_t{1}, ui.height() > 4 ? ui.height() - 4 : 1)
+            : (ui.height() - 10) / 2 * 2;
         std::vector<const cli::Command*> matches;
         for (const auto& item : registry.commands()) {
             const auto text = lowercase(item.name + " " + item.description + " " + category(item) + " " + aliases(item));
@@ -177,24 +179,30 @@ bool browse_help(Ui& ui, const cli::Registry& registry) {
                 content.push_back({{i == selected ? "> " : "  ", i == selected ? selection : primary},
                     {pad(label, (std::min)(std::size_t{18}, width / 2)), i == selected ? selection : command},
                     {ellipsize(suffix, width > 22 ? width - 22 : 1), muted}});
-                content.push_back({{"  " + ellipsize(item.description, width - 2), secondary}});
+                content.push_back({{"  " + ellipsize(item.description, width > 2 ? width - 2 : 1), secondary}});
             }
         }
         if (!details && !options_view) offset = matches.empty() ? 0 : (selected * 2 / rows) * rows;
         offset = (std::min)(offset, content.empty() ? 0 : content.size() - 1);
-        std::string frame = "\n";
-        Line title{{"  " + ui.theme().identity.name, heading}};
-        if (!ui.theme().identity.explorer.empty()) {
-            title.push_back({ui.theme().identity.separator + ui.theme().identity.explorer, secondary});
+        std::string frame = compact ? "" : "\n";
+        Line title{{"  " + ellipsize(ui.theme().identity.name, width), heading}};
+        if (!compact && !ui.theme().identity.explorer.empty()) {
+            const auto used = display_width(ui.theme().identity.name) + display_width(ui.theme().identity.separator);
+            if (width > used) title.push_back({ui.theme().identity.separator +
+                ellipsize(ui.theme().identity.explorer, width - used), secondary});
         }
+        if (compact && searching) title = {{"  / " + ellipsize(query, width > 3 ? width - 3 : 1), highlight}};
         frame += ui.compose(title) + "\n";
-        const auto theme_name = ellipsize(ui.theme().name, (std::min)(std::size_t{24}, width / 2));
-        const Line theme_line{{"  Theme ", muted}, {theme_name, highlight}};
-        frame += ui.compose(theme_line) + "  " + ui.palette_line(width > display_width(theme_name) + 10
-            ? width - display_width(theme_name) - 10 : 0) + "\n";
-        const Line filter{{"  " + std::string(searching ? "/ " : "Search: "), keybind},
-                          {query.empty() ? "all commands" : ellipsize(query, width - 8), highlight}};
-        frame += ui.compose(filter) + "\n\n";
+        if (!compact) {
+            const auto theme_name = ellipsize(ui.theme().name, (std::min)(std::size_t{24}, width / 2));
+            const Line theme_line{{"  Theme ", muted}, {theme_name, highlight}};
+            frame += ui.compose(theme_line) + "  " + ui.palette_line(width > display_width(theme_name) + 10
+                ? width - display_width(theme_name) - 10 : 0) + "\n";
+            const Line filter{{"  " + std::string(searching ? "/ " : "Search: "), keybind},
+                              {query.empty() ? ellipsize("all commands", width > 8 ? width - 8 : 1)
+                                  : ellipsize(query, width > 8 ? width - 8 : 1), highlight}};
+            frame += ui.compose(filter) + "\n\n";
+        }
         for (std::size_t row = 0; row < rows; ++row) {
             if (offset + row < content.size()) frame += "  " + ui.compose(content[offset + row]);
             else if (row == 0 && matches.empty()) frame += "  No matching commands";
@@ -250,6 +258,44 @@ bool browse_help(Ui& ui, const cli::Registry& registry) {
 }
 
 } // namespace
+
+Result<std::optional<std::size_t>> pick_path(Ui& ui, const std::span<const std::string> paths) {
+    if (!ui.interactive()) return std::unexpected(Error{ErrorKind::usage, "--pick requires an interactive terminal"});
+    if (paths.empty()) { ui.info("No matches"); return std::nullopt; }
+    ScreenInput session(ui);
+    if (!session.active) return std::unexpected(Error{ErrorKind::windows, "Could not read keyboard input"});
+    std::size_t selected = 0;
+    for (;;) {
+        ui.refresh_size();
+        const auto width = ui.width() > 5 ? ui.width() - 5 : 1;
+        const auto rows = ui.height() > 4 ? ui.height() - 4 : 1;
+        const auto start = selected / rows * rows;
+        std::string frame = "  " + ui.compose(Line{{ellipsize("Open  " + std::to_string(selected + 1) +
+            " / " + std::to_string(paths.size()), width), heading}}) + "\n\n";
+        for (auto i = start; i < (std::min)(paths.size(), start + rows); ++i) {
+            const auto label = truncate_path(sanitize_text(paths[i]), width);
+            frame += ui.compose(Line{{std::string(i == selected ? "  > " : "    ") + label,
+                                      i == selected ? selection : path}}) + "\n";
+        }
+        frame += "  " + ui.compose(Line{{ellipsize("Up/Down move   Enter open   Esc cancel", width), keybind}});
+        ui.replace_screen(frame);
+        INPUT_RECORD event{};
+        DWORD count{};
+        if (!ReadConsoleInputW(session.input, &event, 1, &count) || !count)
+            return std::unexpected(Error{ErrorKind::windows, "Could not read keyboard input"});
+        if (event.EventType != KEY_EVENT || !event.Event.KeyEvent.bKeyDown) continue;
+        const auto key = event.Event.KeyEvent.wVirtualKeyCode;
+        const auto ch = event.Event.KeyEvent.uChar.UnicodeChar;
+        if (key == VK_ESCAPE || ch == 3 || ch == L'q') return std::nullopt;
+        if (key == VK_RETURN) return selected;
+        if (key == VK_UP && selected) --selected;
+        if (key == VK_DOWN && selected + 1 < paths.size()) ++selected;
+        if (key == VK_PRIOR) selected = selected > rows ? selected - rows : 0;
+        if (key == VK_NEXT) selected = (std::min)(selected + rows, paths.size() - 1);
+        if (key == VK_HOME) selected = 0;
+        if (key == VK_END) selected = paths.size() - 1;
+    }
+}
 
 void show_home(Ui& ui, const cli::Registry& registry, const std::string_view version,
                const std::string_view config, const std::string_view tools_directory) {

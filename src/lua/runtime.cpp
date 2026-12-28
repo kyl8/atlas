@@ -74,13 +74,20 @@ void Runtime::register_completion_provider(std::string name, sol::protected_func
     completion_providers_.insert_or_assign(std::move(name), std::move(handler));
 }
 
-Status Runtime::load_file(const std::filesystem::path& file) {
+Status Runtime::load_file(const std::filesystem::path& file, cli::Registry* registry) {
     if (!valid()) return std::unexpected(initialization_error_);
     std::ifstream stream(file, std::ios::binary);
     if (!stream) {
         return std::unexpected(Error{ErrorKind::io, "Could not read Lua file: " + path_utf8(file)});
     }
     const std::string source(std::istreambuf_iterator<char>(stream), {});
+    const sol::table api = (*state_)["atlas"];
+    auto previous_providers = completion_providers_;
+    const auto rollback = [&] {
+        std::erase_if(commands_, [&](const auto& entry) { return entry.second.source == file; });
+        completion_providers_ = std::move(previous_providers);
+        (*state_)["atlas"] = api;
+    };
     const auto previous_script = std::exchange(current_script_, file);
     try {
         const auto chunk = "@" + path_utf8(file);
@@ -88,24 +95,44 @@ Status Runtime::load_file(const std::filesystem::path& file) {
         current_script_ = previous_script;
         if (!result.valid()) {
             const sol::error error = result;
+            rollback();
             return std::unexpected(script_error(file, error.what()));
+        }
+        const sol::object after = (*state_)["atlas"];
+        if (!after.is<sol::table>() || after.as<sol::table>() != api) {
+            rollback();
+            return std::unexpected(Error{ErrorKind::lua, "Script must preserve the global atlas table"});
+        }
+        if (registry) {
+            auto added = register_file(*registry, file);
+            if (!added) rollback();
+            return added;
         }
     } catch (const std::exception& exception) {
         current_script_ = previous_script;
+        rollback();
         return std::unexpected(script_error(file, exception.what()));
     }
     return {};
 }
 
 Status Runtime::load_user_config() {
-    if (config_loaded_) return {};
+    if (config_loaded_) return config_status_;
     config_loaded_ = true;
+    config_status_ = read_config();
+    if (!config_status_) load_warnings.push_back("config.lua: " + config_status_.error().message + " " + config_status_.error().detail);
+    return config_status_;
+}
+
+Status Runtime::read_config() {
+    if (!valid()) return std::unexpected(initialization_error_);
     auto directory = win::user_atlas_directory();
     if (!directory) return std::unexpected(directory.error());
     const auto config = *directory / L"config.lua";
     std::error_code error;
-    if (!std::filesystem::exists(config, error)) return {};
+    const auto exists = std::filesystem::exists(config, error);
     if (error) return std::unexpected(Error{ErrorKind::io, "Could not inspect Lua config", error.message()});
+    if (!exists) return {};
     auto loaded = load_file(config);
     const sol::object api = (*state_)["atlas"];
     if (!api.is<sol::table>()) return std::unexpected(Error{ErrorKind::lua,
@@ -122,9 +149,9 @@ Status Runtime::load_user_config() {
     return loaded;
 }
 
-Status Runtime::load_directory(const std::filesystem::path& directory, const bool best_effort) {
+Status Runtime::load_directory(const std::filesystem::path& directory, cli::Registry& registry) {
     std::error_code error;
-    if (!std::filesystem::exists(directory, error)) return {};
+    if (!std::filesystem::exists(directory, error) && !error) return {};
     if (error) {
         return std::unexpected(Error{ErrorKind::io, "Could not inspect Lua directory: " + path_utf8(directory), error.message()});
     }
@@ -140,31 +167,46 @@ Status Runtime::load_directory(const std::filesystem::path& directory, const boo
     }
     std::ranges::sort(scripts);
     for (const auto& script : scripts) {
-        if (auto loaded = load_file(script); !loaded && !best_effort) return loaded;
+        auto loaded = load_file(script, &registry);
+        if (!loaded) load_warnings.push_back(path_utf8(script) + ": " + loaded.error().message + " " + loaded.error().detail);
     }
     return {};
 }
 
-Status Runtime::load_user_extensions(const bool best_effort) {
+Status Runtime::load_user_extensions(cli::Registry& registry) {
     if (extensions_loaded_) return {};
     extensions_loaded_ = true;
-    if (auto loaded = load_user_config(); !loaded && !best_effort) return loaded;
     auto directory = win::user_atlas_directory();
     if (!directory) return std::unexpected(directory.error());
-    if (auto loaded = load_directory(*directory / L"commands", best_effort); !loaded) return loaded;
-    return load_directory(*directory / L"plugins", best_effort);
+    if (load_user_config()) {
+        const auto config = *directory / L"config.lua";
+        if (auto added = register_file(registry, config); !added) {
+            std::erase_if(commands_, [&](const auto& entry) { return entry.second.source == config; });
+            completion_providers_.clear();
+            load_warnings.push_back("config.lua: " + added.error().message);
+        }
+    }
+    for (const auto* folder : {L"commands", L"plugins"}) {
+        if (auto loaded = load_directory(*directory / folder, registry); !loaded)
+            load_warnings.push_back(loaded.error().message + " " + loaded.error().detail);
+    }
+    return {};
 }
 
 Status Runtime::add_commands_to(cli::Registry& registry) {
+    return register_file(registry, {});
+}
+
+Status Runtime::register_file(cli::Registry& registry, const std::filesystem::path& file) {
+    std::vector<cli::Command> pending;
     std::vector<std::string> names;
     names.reserve(commands_.size());
     for (const auto& [name, command] : commands_) {
-        static_cast<void>(command);
-        names.push_back(name);
+        if (file.empty() || command.source == file) names.push_back(name);
     }
     std::ranges::sort(names);
     for (const auto& name : names) {
-        if (registry.find(name) != nullptr) continue;
+        if (file.empty() && registry.find(name) != nullptr) continue;
         const auto& command = commands_.at(name);
         const auto source = command.source.empty() ? std::string("Lua") : path_utf8(command.source.filename());
         cli::Command lua_command{name,
@@ -176,10 +218,9 @@ Status Runtime::add_commands_to(cli::Registry& registry) {
         lua_command.user_defined = true;
         lua_command.aliases = command.aliases;
         lua_command.source = path_utf8(command.source);
-        auto added = registry.add(std::move(lua_command));
-        if (!added) return added;
+        pending.push_back(std::move(lua_command));
     }
-    return {};
+    return registry.add_batch(std::move(pending));
 }
 
 Result<std::vector<completion::Item>> Runtime::complete(const std::string_view provider,

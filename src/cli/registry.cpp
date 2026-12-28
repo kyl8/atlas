@@ -23,6 +23,17 @@ Status Registry::add(Command command) {
     return {};
 }
 
+Status Registry::add_batch(std::vector<Command> commands) {
+    const auto before = commands_.size();
+    for (auto& command : commands) {
+        if (auto added = add(std::move(command)); !added) {
+            commands_.resize(before);
+            return added;
+        }
+    }
+    return {};
+}
+
 const Command* Registry::find(const std::string_view name) const noexcept {
     for (const auto& command : commands_) {
         if (command.name == name || std::ranges::find(command.aliases, name) != command.aliases.end()) {

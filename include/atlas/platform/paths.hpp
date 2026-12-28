@@ -8,6 +8,7 @@
 namespace atlas::win {
 
 Result<std::filesystem::path> resolve_path(std::string_view input);
+Result<std::filesystem::path> executable_path();
 Result<std::filesystem::path> user_atlas_directory();
 
 // Writes through a flushed sibling file and replaces the destination while

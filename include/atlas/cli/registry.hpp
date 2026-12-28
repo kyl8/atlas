@@ -8,12 +8,14 @@
 #include <string_view>
 #include <vector>
 
+namespace atlas::lua { class Runtime; }
 namespace atlas::terminal { class Ui; }
 
 namespace atlas::cli {
 
 struct CommandContext {
     terminal::Ui& ui;
+    lua::Runtime* runtime{};
 };
 
 using CommandHandler = std::function<Result<int>(CommandContext&, std::span<const std::string>)>;
@@ -57,6 +59,7 @@ struct Command {
 class Registry {
 public:
     Status add(Command command);
+    Status add_batch(std::vector<Command> commands);
     [[nodiscard]] const Command* find(std::string_view name) const noexcept;
     [[nodiscard]] std::vector<std::string_view> suggestions(std::string_view name) const;
     [[nodiscard]] const std::vector<Command>& commands() const noexcept { return commands_; }

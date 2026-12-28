@@ -1,3 +1,4 @@
+#include "atlas/cli/registry.hpp"
 #include "atlas/cli/parser.hpp"
 
 #include <array>
@@ -8,7 +9,7 @@ namespace {
 
 constexpr std::array color_values{std::string_view{"auto"}, std::string_view{"always"}, std::string_view{"never"}};
 constexpr std::array<GlobalOptionSpec, 9> option_specs{{
-    {GlobalOptionId::help, "--help", "-?", "Show global or command-specific help", {}, {}},
+    {GlobalOptionId::help, "--help", "-h", "Show global or command-specific help", {}, {}},
     {GlobalOptionId::version, "--version", "-V", "Show the installed Atlas version", {}, {}},
     {GlobalOptionId::color, "--color", "-c", "Set colors to auto, always, or never", "mode", color_values},
     {GlobalOptionId::plain, "--plain", "-p", "Emit simple output suitable for scripts and pipes", {}, {}},
@@ -22,6 +23,7 @@ constexpr std::array<GlobalOptionSpec, 9> option_specs{{
 const GlobalOptionSpec* option(const std::string_view argument) {
     const auto separator = argument.find('=');
     const auto name = argument.substr(0, separator);
+    if (name == "-?") return &option_specs.front();
     for (const auto& candidate : option_specs) {
         if (name == candidate.long_name || (!candidate.short_name.empty() && name == candidate.short_name)) return &candidate;
     }
@@ -32,7 +34,7 @@ const GlobalOptionSpec* option(const std::string_view argument) {
 
 std::span<const GlobalOptionSpec> global_options() noexcept { return option_specs; }
 
-Result<Invocation> parse(const std::span<const std::string_view> arguments) {
+Result<Invocation> parse(const std::span<const std::string_view> arguments, const Registry* builtins) {
     Invocation result;
     const auto apply = [&](const GlobalOptionId id) {
         switch (id) {
@@ -50,8 +52,14 @@ Result<Invocation> parse(const std::span<const std::string_view> arguments) {
     bool options = true;
     for (std::size_t index = 0; index < arguments.size(); ++index) {
         const auto argument = arguments[index];
-        if (options && argument == "--") { options = false; continue; }
-        if (options && argument.size() > 2 && argument.front() == '-' && argument[1] != '-' && option(argument) == nullptr) {
+        if (options && argument == "--") {
+            options = false;
+            if (!result.command.empty()) result.arguments.emplace_back("--");
+            continue;
+        }
+        const bool builtin = builtins && builtins->find(result.command);
+        if (result.command.empty() && options && argument.size() > 2 && argument.front() == '-'
+            && argument[1] != '-' && option(argument) == nullptr) {
             std::vector<const GlobalOptionSpec*> clustered;
             std::string_view attached_value;
             bool recognized = true;
@@ -79,7 +87,8 @@ Result<Invocation> parse(const std::span<const std::string_view> arguments) {
                 continue;
             }
         }
-        const auto* global = options ? option(argument) : nullptr;
+        const auto* global = options && (result.command.empty() || argument.starts_with("--") || (builtin && argument != "-h"))
+            ? option(argument) : nullptr;
         if (global && global->id == GlobalOptionId::color) {
             std::string_view value;
             if (!argument.contains('=')) {

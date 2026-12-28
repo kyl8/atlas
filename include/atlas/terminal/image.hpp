@@ -17,6 +17,11 @@ struct ImageOptions {
     std::optional<std::size_t> height;
     double cell_ratio{0.5};
     ImageBackend backend{ImageBackend::automatic};
+    std::optional<std::size_t> cell_width;
+    std::optional<std::size_t> cell_height;
+    double pixel_scale{1.25};
+    std::optional<std::size_t> viewport_width;
+    bool center{};
 };
 
 struct RenderedImage {

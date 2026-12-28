@@ -78,6 +78,7 @@ std::set<char> reserved_shorts() {
     for (const auto& option : global_options()) if (option.short_name.size() == 2) {
         used.insert(option.short_name[1]);
     }
+    used.insert('?');
     return used;
 }
 
@@ -113,15 +114,6 @@ Status validate_scope(const std::string_view command_name,
             const auto long_name = std::ranges::find_if(parsed, [](const auto& name) { return name.starts_with("--"); });
             const std::string canonical = long_name == parsed.end() ? parsed.front() : *long_name;
             for (const auto& name : parsed) {
-                if (name.size() == 2) {
-                    if (const auto* global_option = global(name);
-                        global_option && std::ranges::find(parsed, global_option->long_name) == parsed.end()) {
-                        return std::unexpected(Error{
-                            ErrorKind::usage,
-                            "Option " + name + " in command '" + std::string(command_name) +
-                                "' conflicts with global " + std::string(global_option->long_name)});
-                    }
-                }
                 const auto [existing, inserted] = owners.emplace(name, canonical);
                 if (!inserted && existing->second != canonical) {
                     return std::unexpected(Error{
@@ -180,6 +172,13 @@ std::vector<std::string> normalize_options(const Command& command, const std::sp
             const auto separator = argument.find('=');
             result.push_back(separator == std::string::npos ? option->canonical :
                 option->canonical + argument.substr(separator));
+            if (option->takes_value && separator == std::string::npos && index + 1 < arguments.size()) {
+                result.push_back(arguments[++index]);
+            }
+            continue;
+        }
+        if (argument == "-h" || argument == "-?") {
+            result.emplace_back("--help");
             continue;
         }
         if (argument.size() <= 2 || argument.front() != '-' || argument[1] == '-') {
@@ -195,6 +194,7 @@ std::vector<std::string> normalize_options(const Command& command, const std::sp
             expanded.push_back(option->canonical);
             if (option->takes_value) {
                 if (position + 1 < argument.size()) expanded.push_back(argument.substr(position + 1));
+                else if (index + 1 < arguments.size()) expanded.push_back(arguments[++index]);
                 position = argument.size();
             }
         }

@@ -28,9 +28,10 @@ public:
 
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] const Error& initialization_error() const noexcept;
-    Status load_file(const std::filesystem::path& file);
+    Status load_file(const std::filesystem::path& file, cli::Registry* registry = nullptr);
     Status load_user_config();
-    Status load_user_extensions(bool best_effort = false);
+    Status load_user_extensions(cli::Registry& registry);
+    std::vector<std::string> load_warnings;
     Status add_commands_to(cli::Registry& registry);
     Result<std::vector<completion::Item>> complete(std::string_view provider,
         std::string_view current, std::span<const std::string> completed);
@@ -57,7 +58,10 @@ private:
     void bind_ui();
     void register_command(std::string name, sol::protected_function handler);
     void register_completion_provider(std::string name, sol::protected_function handler);
-    Status load_directory(const std::filesystem::path& directory, bool best_effort = false);
+    Status load_directory(const std::filesystem::path& directory, cli::Registry& registry);
+    Status register_file(cli::Registry& registry, const std::filesystem::path& file);
+    Status read_config();
+    Status config_status_;
 
     // Lua references are destroyed before their owning state (reverse member order).
     std::unique_ptr<sol::state> state_;

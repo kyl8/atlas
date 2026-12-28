@@ -3,6 +3,7 @@
 
 #include <Windows.h>
 #include <TlHelp32.h>
+#include <winver.h>
 #include <io.h>
 
 #include <array>
@@ -20,6 +21,22 @@ namespace {
 bool environment_present(const wchar_t* name) {
     SetLastError(ERROR_SUCCESS);
     return GetEnvironmentVariableW(name, nullptr, 0) != 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+}
+
+bool supports_sixel(const DWORD pid) {
+    win::UniqueHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    std::array<wchar_t, 32768> path{};
+    DWORD size = static_cast<DWORD>(path.size());
+    if (!process.get() || !QueryFullProcessImageNameW(process.get(), 0, path.data(), &size)) return false;
+    DWORD unused{};
+    const auto bytes = GetFileVersionInfoSizeW(path.data(), &unused);
+    std::vector<BYTE> info(bytes);
+    if (!bytes || !GetFileVersionInfoW(path.data(), 0, bytes, info.data())) return false;
+    VS_FIXEDFILEINFO* version{};
+    UINT length{};
+    if (!VerQueryValueW(info.data(), L"\\", reinterpret_cast<void**>(&version), &length) ||
+        length < sizeof(VS_FIXEDFILEINFO)) return false;
+    return version->dwProductVersionMS >= MAKELONG(22, 1);
 }
 
 bool hosted_by_windows_terminal() {
@@ -41,7 +58,7 @@ bool hosted_by_windows_terminal() {
             if (found == processes.end()) break;
             const std::wstring_view executable(found->szExeFile);
             if (_wcsicmp(executable.data(), L"WindowsTerminal.exe") == 0 ||
-                _wcsicmp(executable.data(), L"WindowsTerminalPreview.exe") == 0) return true;
+                _wcsicmp(executable.data(), L"WindowsTerminalPreview.exe") == 0) return supports_sixel(process);
             if (found->th32ParentProcessID == 0 || found->th32ParentProcessID == process) break;
             process = found->th32ParentProcessID;
         }
@@ -124,7 +141,8 @@ std::string color_code(const Rgb color, const ColorLevel level, const bool backg
 
 Terminal::Terminal(const ColorMode color_mode)
     : output_(detect(GetStdHandle(STD_OUTPUT_HANDLE), _fileno(stdout), color_mode)),
-      error_(detect(GetStdHandle(STD_ERROR_HANDLE), _fileno(stderr), color_mode)) {}
+      error_(detect(GetStdHandle(STD_ERROR_HANDLE), _fileno(stderr), color_mode)),
+      last_size_check_(std::chrono::steady_clock::now()) {}
 
 Capabilities Terminal::detect(const HANDLE handle, const int descriptor, const ColorMode color_mode) {
     Capabilities result;
@@ -164,14 +182,19 @@ Capabilities Terminal::detect(const HANDLE handle, const int descriptor, const C
     if (console && !result.vt) return result;
     result.color = preferred_color_level();
     result.image_blocks = result.unicode && result.color != ColorLevel::none;
-    // Windows Terminal 1.22+ supports Sixel. WT_SESSION is deliberately used as
-    // a conservative capability signal; other terminals keep the block fallback.
+    // WT_SESSION can be inherited by other hosts. Check the actual terminal version.
     result.sixel = result.vt && result.is_tty && environment_present(L"WT_SESSION") &&
                    hosted_by_windows_terminal();
     return result;
 }
 
-const Capabilities& Terminal::capabilities(const Stream stream) const noexcept {
+Capabilities Terminal::capabilities(const Stream stream) const noexcept {
+    std::scoped_lock lock(capabilities_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_size_check_ >= std::chrono::milliseconds(100)) {
+        refresh_size_locked();
+        last_size_check_ = now;
+    }
     return stream == Stream::output ? output_ : error_;
 }
 
@@ -207,23 +230,39 @@ void Terminal::clear_line(const Stream stream) {
 }
 
 void Terminal::refresh_size() {
+    std::scoped_lock lock(capabilities_mutex_);
+    refresh_size_locked();
+    last_size_check_ = std::chrono::steady_clock::now();
+}
+
+void Terminal::refresh_size_locked() const {
     for (const auto stream : {Stream::output, Stream::error}) {
+        auto& capability = stream == Stream::output ? output_ : error_;
+        if (!capability.is_tty) continue;
+        const auto handle = GetStdHandle(stream == Stream::output ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
         CONSOLE_SCREEN_BUFFER_INFO info{};
-        if (GetConsoleScreenBufferInfo(GetStdHandle(stream == Stream::output ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE), &info)) {
-            auto& capability = stream == Stream::output ? output_ : error_;
+        if (GetConsoleScreenBufferInfo(handle, &info)) {
             capability.width = static_cast<std::size_t>(info.srWindow.Right - info.srWindow.Left + 1);
             capability.height = static_cast<std::size_t>(info.srWindow.Bottom - info.srWindow.Top + 1);
+        }
+        CONSOLE_FONT_INFOEX font{};
+        font.cbSize = sizeof(font);
+        if (GetCurrentConsoleFontEx(handle, FALSE, &font)) {
+            if (font.dwFontSize.X > 0) capability.cell_width = static_cast<std::size_t>(font.dwFontSize.X);
+            if (font.dwFontSize.Y > 0) capability.cell_height = static_cast<std::size_t>(font.dwFontSize.Y);
         }
     }
 }
 
 void Terminal::screen(const bool enter) {
-    if (!output_.is_tty || !output_.vt) return;
+    const auto caps = capabilities(Stream::output);
+    if (!caps.is_tty || !caps.vt) return;
     write(Stream::output, enter ? "\x1b[?1049h\x1b[?25l" : "\x1b[0m\x1b[?25h\x1b[?1049l", true);
 }
 
 void Terminal::replace_screen(const std::string_view frame) {
-    if (!output_.is_tty || !output_.vt) return;
+    const auto caps = capabilities(Stream::output);
+    if (!caps.is_tty || !caps.vt) return;
     write(Stream::output, "\x1b[H\x1b[2J" + std::string(frame), true);
 }
 

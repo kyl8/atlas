@@ -198,6 +198,58 @@ Result<int> open_target(cli::CommandContext& context, const std::span<const std:
     return 0;
 }
 
+Result<int> open_saved(cli::CommandContext& context, std::span<const std::string> paths,
+                       std::optional<std::size_t> index = std::nullopt) {
+    if (!index) {
+        auto choice = terminal::pick_path(context.ui, paths);
+        if (!choice) return std::unexpected(choice.error());
+        if (!*choice) return 0;
+        index = *choice;
+    }
+    if (*index >= paths.size()) return std::unexpected(Error{ErrorKind::usage, "No such recent entry"});
+    const auto& path = paths[*index];
+    auto target = win::widen(path);
+    if (!target) return std::unexpected(target.error());
+    std::error_code error;
+    if (!std::filesystem::path(*target).is_absolute() || !std::filesystem::exists(*target, error))
+        return std::unexpected(Error{ErrorKind::not_found, "Path unavailable: " + path});
+    if (auto opened = win::shell_open(*target); !opened) return std::unexpected(opened.error());
+    if (context.ui.json()) context.ui.data_line("{\"opened\":\"" + json_escape(path) + "\"}");
+    else context.ui.success("Opened " + path);
+    return 0;
+}
+
+Result<int> recent(cli::CommandContext& context, std::span<const std::string> arguments) {
+    if (arguments.size() > 1) return std::unexpected(Error{ErrorKind::usage, "Usage: atlas recent [number|--pick|--clear]"});
+    if (!arguments.empty() && arguments.front() == "--clear") {
+        if (auto result = win::clear_recent(); !result) return std::unexpected(result.error());
+        if (context.ui.json()) context.ui.data_line("[]");
+        else context.ui.success("Recent history cleared");
+        return 0;
+    }
+    auto paths = win::recent_paths();
+    if (!paths) return std::unexpected(paths.error());
+    if (!arguments.empty()) {
+        const auto& arg = arguments.front();
+        if (arg == "--pick") return open_saved(context, *paths);
+        std::size_t number{};
+        const auto parsed = std::from_chars(arg.data(), arg.data() + arg.size(), number);
+        if (parsed.ec != std::errc{} || parsed.ptr != arg.data() + arg.size() || !number)
+            return std::unexpected(Error{ErrorKind::usage, "Usage: atlas recent [number|--pick|--clear]"});
+        return open_saved(context, *paths, number - 1);
+    }
+    if (context.ui.human() && paths->empty()) context.ui.info("No recent paths. Use atlas open <path> first.");
+    std::string json = "[";
+    for (std::size_t i = 0; i < paths->size(); ++i) {
+        const auto& path = (*paths)[i];
+        if (context.ui.json()) json += (i ? ",\"" : "\"") + json_escape(path) + "\"";
+        else if (context.ui.human()) context.ui.paragraph(std::to_string(i + 1) + "  " + path, terminal::StyleToken::path);
+        else context.ui.data_line(path);
+    }
+    if (context.ui.json()) context.ui.data_line(json + "]");
+    return 0;
+}
+
 std::optional<std::wstring> environment_value(const std::wstring_view name) {
     const std::wstring owned(name);
     const auto required = GetEnvironmentVariableW(owned.c_str(), nullptr, 0);
@@ -219,7 +271,7 @@ std::wstring tool_environment_name(const std::string_view name) {
     return result;
 }
 
-Result<ToolLocationOptions> tool_options(const std::string_view name, lua::Runtime* runtime = nullptr) {
+Result<ToolLocationOptions> tool_options(const std::string_view name, lua::Runtime* runtime) {
     ToolLocationOptions options;
     if (auto explicit_path = environment_value(tool_environment_name(name))) {
         options.configured_path = std::filesystem::path(*explicit_path);
@@ -239,15 +291,9 @@ Result<ToolLocationOptions> tool_options(const std::string_view name, lua::Runti
     if (has_config && !std::filesystem::is_regular_file(config, config_error)) {
         return std::unexpected(Error{ErrorKind::io, "~/.atlas/config.lua is not a regular file", config_error.message()});
     }
-    if (!has_config || (options.configured_path && options.tools_directory)) return options;
+    if (options.configured_path && options.tools_directory) return options;
 
-    std::unique_ptr<lua::Runtime> owned_runtime;
-    if (!runtime) {
-        owned_runtime = std::make_unique<lua::Runtime>();
-        runtime = owned_runtime.get();
-        if (!runtime->valid()) return std::unexpected(runtime->initialization_error());
-        if (auto loaded = runtime->load_user_config(); !loaded) return std::unexpected(loaded.error());
-    }
+    if (auto loaded = runtime->load_user_config(); !loaded) return std::unexpected(loaded.error());
     if (!options.configured_path) {
         if (auto configured = runtime->configured_tool(name)) {
             auto path = win::resolve_path(*configured);
@@ -260,13 +306,15 @@ Result<ToolLocationOptions> tool_options(const std::string_view name, lua::Runti
             auto path = win::resolve_path(*configured);
             if (!path) return std::unexpected(path.error());
             options.tools_directory = std::move(*path);
+        } else if (std::filesystem::is_directory(*atlas_directory / L"tools", config_error)) {
+            options.tools_directory = *atlas_directory / L"tools";
         }
     }
     return options;
 }
 
-Result<std::filesystem::path> resolve_tool(const std::string_view name) {
-    auto options = tool_options(name);
+Result<std::filesystem::path> resolve_tool(const std::string_view name, lua::Runtime* runtime) {
+    auto options = tool_options(name, runtime);
     if (!options) return std::unexpected(options.error());
     return locate_tool(name, *options);
 }
@@ -340,8 +388,8 @@ Result<std::uint64_t> everything_index_count(const std::filesystem::path& es) {
     return count;
 }
 
-Status start_everything_for_search(const std::filesystem::path& es) {
-    auto everything = resolve_tool("Everything");
+Status start_everything_for_search(const std::filesystem::path& es, cli::CommandContext& context) {
+    auto everything = resolve_tool("Everything", context.runtime);
     if (!everything) {
         return std::unexpected(Error{ErrorKind::not_found,
             "Everything is not running and 'Everything.exe' could not be started. "
@@ -356,7 +404,8 @@ Status start_everything_for_search(const std::filesystem::path& es) {
     // The IPC window appears before a fresh index is necessarily ready. Wait a
     // short bounded period so the first search behaves like every later search.
     bool ipc_ready = false;
-    for (int attempt = 0; attempt < 75; ++attempt) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (std::chrono::steady_clock::now() < deadline) {
         auto count = everything_index_count(es);
         if (count) {
             ipc_ready = true;
@@ -372,8 +421,8 @@ Status start_everything_for_search(const std::filesystem::path& es) {
 }
 
 Result<int> search_status(cli::CommandContext& context) {
-    const auto es = resolve_tool("es");
-    const auto everything = resolve_tool("Everything");
+    const auto es = resolve_tool("es", context.runtime);
+    const auto everything = resolve_tool("Everything", context.runtime);
     const auto service = win::query_service(L"Everything");
     std::string version;
     std::optional<std::uint64_t> count;
@@ -429,10 +478,64 @@ Result<int> search_status(cli::CommandContext& context) {
     return ready ? 0 : 1;
 }
 
+Result<int> doctor(cli::CommandContext& context, const std::span<const std::string> arguments) {
+    if (!arguments.empty()) return std::unexpected(Error{ErrorKind::usage, "Usage: atlas doctor [--json]"});
+    auto root = win::user_atlas_directory();
+    if (!root) return std::unexpected(root.error());
+    auto& ui = context.ui;
+    const auto text = [](const std::filesystem::path& path) { return win::narrow(path.native()).value_or("?"); };
+    const auto executable = win::executable_path();
+    if (!executable) return std::unexpected(executable.error());
+    const auto shell = environment_value(L"ATLAS_POWERSHELL_EXE");
+    const auto script = *root / L"completion" / L"atlas.ps1";
+    const bool completion = powershell_installed(script);
+    std::error_code error;
+    const auto config = *root / L"config.lua";
+    const bool configured = std::filesystem::is_regular_file(config, error);
+    auto& issues = context.runtime->load_warnings;
+    if (auto tools = context.runtime->configured_tool_names(); !tools) issues.push_back(tools.error().message);
+    if (ui.theme().art.kind == terminal::ArtKind::image && !std::filesystem::is_regular_file(ui.theme().art.source, error))
+        issues.push_back("Image unavailable: " + text(ui.theme().art.source));
+    const auto es = resolve_tool("es", context.runtime);
+    auto count = es ? everything_index_count(*es) : Result<std::uint64_t>(std::unexpected(es.error()));
+    const auto state = !es ? "missing" : !count ? "unavailable" : *count == 0 ? "empty" : "ready";
+    const auto detail = count ? std::to_string(*count) + " indexed items" : count.error().message;
+    const auto caps = ui.capabilities();
+    const auto renderer = !caps.is_tty ? "redirected" : caps.sixel ? "sixel" : caps.image_blocks ? "blocks" : "text";
+    const auto quote = [](const std::string_view val) { return "\"" + json_escape(val) + "\""; };
+    if (ui.json()) {
+        std::string output = "{\"version\":\"" ATLAS_VERSION "\",\"executable\":" + quote(text(*executable)) +
+            ",\"powershell_executable\":" + (shell ? quote(text(*shell)) : "null") +
+            ",\"config\":" + quote(text(config)) + ",\"configured\":" + (configured ? "true" : "false") +
+            ",\"theme\":" + quote(ui.theme().name) + ",\"completion\":" + (completion ? "true" : "false") +
+            ",\"renderer\":" + quote(renderer) + ",\"everything\":{\"status\":" + quote(state) +
+            ",\"detail\":" + quote(detail) + ",\"es\":" + (es ? quote(text(*es)) : "null") + "},\"issues\":[";
+        for (const auto& issue : issues) {
+            if (output.back() != '[') output += ',';
+            output += quote(issue);
+        }
+        ui.data_line(output + "]}");
+    } else {
+        ui.heading("Atlas doctor", ATLAS_VERSION);
+        ui.data_line("Executable  " + text(*executable));
+        if (shell) ui.data_line("Shell path  " + text(*shell));
+        ui.data_line("Config      " + text(config) + (configured ? "" : " (defaults)"));
+        ui.data_line("Theme       " + ui.theme().name);
+        ui.data_line("PowerShell  " + (completion ? text(script) : "run atlas completion install powershell"));
+        ui.data_line("Images      " + std::string(renderer));
+        ui.data_line("Everything  " + std::string(state) + " (" + terminal::sanitize_text(detail) + ")");
+        if (!count || !*count) ui.data_line("            Run atlas search --status for details.");
+        ui.data_line("Config/Lua  " + (issues.empty() ? std::string("OK") : std::to_string(issues.size()) + " issues"));
+        for (const auto& issue : issues) ui.data_line("  ! " + terminal::sanitize_text(issue));
+    }
+    return issues.empty() ? 0 : 1;
+}
+
 Result<int> search(cli::CommandContext& context, const std::span<const std::string> arguments) {
     if (arguments.size() == 1 && arguments.front() == "--status") return search_status(context);
     if (arguments.empty()) return show_tree(context, {});
 
+    bool pick = false;
     bool here = false;
     bool tree = false;
     bool has_query = false;
@@ -449,6 +552,7 @@ Result<int> search(cli::CommandContext& context, const std::span<const std::stri
         if (argument == "--status") {
             return std::unexpected(Error{ErrorKind::usage, "--status cannot be combined with a search query or other options"});
         }
+        if (argument == "--pick") { pick = true; continue; }
         if (argument == "--here") { here = true; continue; }
         if (argument == "--tree") { tree = true; continue; }
         if (argument == "--fuzzy") { fuzzy_requested = true; continue; }
@@ -474,6 +578,9 @@ Result<int> search(cli::CommandContext& context, const std::span<const std::stri
         }
         if (!argument.empty() && argument.front() != '-' && argument.front() != '/') has_query = true;
         normalized_arguments.push_back(argument);
+    }
+    if (pick && (!has_query || tree || !context.ui.interactive())) {
+        return std::unexpected(Error{ErrorKind::usage, "--pick requires a query and an interactive terminal without --tree"});
     }
     if (!has_query) {
         if (fuzzy_requested || exact_requested) {
@@ -519,7 +626,7 @@ Result<int> search(cli::CommandContext& context, const std::span<const std::stri
         });
     const bool fuzzy = !context.ui.raw() && !exact_requested && (fuzzy_requested || automatic_fuzzy);
 
-    auto executable = resolve_tool("es");
+    auto executable = resolve_tool("es", context.runtime);
     if (!executable) {
         if (executable.error().kind != ErrorKind::not_found) return std::unexpected(executable.error());
         return std::unexpected(Error{ErrorKind::not_found,
@@ -608,7 +715,7 @@ Result<int> search(cli::CommandContext& context, const std::span<const std::stri
     if (context.ui.raw()) {
         auto probe = everything_index_count(*executable);
         if (!probe && probe.error().native_code == 8) {
-            if (auto started_backend = start_everything_for_search(*executable); !started_backend) {
+            if (auto started_backend = start_everything_for_search(*executable, context); !started_backend) {
                 spinner->finish();
                 return std::unexpected(started_backend.error());
             }
@@ -618,7 +725,7 @@ Result<int> search(cli::CommandContext& context, const std::span<const std::stri
     if (result && result->exit_code == 8 && !context.ui.raw()) {
         plain_prefix.clear();
         streaming = false;
-        if (auto launched = start_everything_for_search(*executable); !launched) {
+        if (auto launched = start_everything_for_search(*executable, context); !launched) {
             spinner->finish();
             return std::unexpected(launched.error());
         }
@@ -675,6 +782,12 @@ Result<int> search(cli::CommandContext& context, const std::span<const std::stri
         if (items->size() > result_limit) items->resize(result_limit);
     }
     if (!result->stderr_text.empty()) context.ui.warning(result->stderr_text);
+    if (pick) {
+        std::vector<std::string> paths;
+        paths.reserve(items->size());
+        for (const auto& item : *items) paths.push_back(search_path(item));
+        return open_saved(context, paths);
+    }
     if (!context.ui.human() && !context.ui.json()) {
         for (const auto& item : *items) context.ui.data_line(search_path(item));
         return 0;
@@ -798,7 +911,7 @@ std::string tool_key(std::string name) {
 }
 
 Result<int> list_tools(cli::CommandContext& context) {
-    lua::Runtime runtime;
+    auto& runtime = *context.runtime;
     if (!runtime.valid()) return std::unexpected(runtime.initialization_error());
     if (auto loaded = runtime.load_user_config(); !loaded) return std::unexpected(loaded.error());
     auto configured = runtime.configured_tool_names();
@@ -891,7 +1004,7 @@ Result<int> show_tool(cli::CommandContext& context, const std::span<const std::s
     if (arguments.size() != 1) {
         return std::unexpected(Error{ErrorKind::usage, "Usage: atlas tools [list|<name>]"});
     }
-    auto path = resolve_tool(arguments.front());
+    auto path = resolve_tool(arguments.front(), context.runtime);
     if (!path) return std::unexpected(path.error());
     auto display = win::narrow(path->native());
     if (!display) return std::unexpected(display.error());
@@ -948,7 +1061,7 @@ Result<int> setup(cli::CommandContext& context, const std::span<const std::strin
 
     const auto config = *atlas_directory / L"config.lua";
     if (std::filesystem::exists(config, error)) {
-        lua::Runtime runtime;
+        auto& runtime = *context.runtime;
         if (!runtime.valid()) return std::unexpected(runtime.initialization_error());
         if (auto loaded = runtime.load_user_config(); !loaded) return std::unexpected(loaded.error());
         if (auto configured = runtime.configured_tools_directory()) {
@@ -979,13 +1092,13 @@ Result<int> setup(cli::CommandContext& context, const std::span<const std::strin
     return 0;
 }
 
-Result<std::string> active_theme_name() {
+Result<std::string> active_theme_name(cli::CommandContext& context) {
     auto directory = win::user_atlas_directory();
     if (!directory) return std::unexpected(directory.error());
     std::error_code error;
     if (!std::filesystem::exists(*directory / L"config.lua", error)) return std::string("default");
     if (error) return std::unexpected(Error{ErrorKind::io, "Could not inspect theme configuration", error.message()});
-    lua::Runtime runtime;
+    auto& runtime = *context.runtime;
     if (!runtime.valid()) return std::unexpected(runtime.initialization_error());
     if (auto loaded = runtime.load_user_config(); !loaded) return std::unexpected(loaded.error());
     auto configured = runtime.configured_theme();
@@ -1047,7 +1160,7 @@ Result<int> theme_command(cli::CommandContext& context, const std::span<const st
         if (action == "list" && arguments.size() != 1) {
             return std::unexpected(Error{ErrorKind::usage, "Usage: atlas theme list"});
         }
-        auto active = active_theme_name();
+        auto active = active_theme_name(context);
         if (!active) {
             context.ui.warning("Could not read the selected theme; showing available themes with the default fallback");
             active = std::string("default");
@@ -1083,7 +1196,7 @@ Result<int> theme_command(cli::CommandContext& context, const std::span<const st
     }
     if (action == "preview") {
         if (arguments.size() > 2) return std::unexpected(Error{ErrorKind::usage, "Usage: atlas theme preview [name]"});
-        auto name = arguments.size() == 2 ? Result<std::string>(arguments[1]) : active_theme_name();
+        auto name = arguments.size() == 2 ? Result<std::string>(arguments[1]) : active_theme_name(context);
         if (!name) return std::unexpected(name.error());
         auto loaded = named_theme(*name);
         if (!loaded) return std::unexpected(loaded.error());
@@ -1105,10 +1218,20 @@ Result<int> theme_command(cli::CommandContext& context, const std::span<const st
 Status register_builtins(cli::Registry& registry) {
     if (auto status = register_completion_command(registry); !status) return status;
     if (auto status = registry.add({
+            "recent", "List or reopen recently opened files and directories", "atlas recent [number|--pick|--clear]",
+            {}, recent, {"Keeps 30 local paths. Set ATLAS_NO_HISTORY=1 to stop recording.",
+                {{"[number]", "Reopen an entry, starting at 1."}},
+                {{"-P, --pick", "Choose a path with the arrow keys."}, {"--clear", "Forget all recent paths."}},
+                {{"atlas recent 1", "Reopen the last path."}}, "Discovery"}}); !status) return status;
+    if (auto status = registry.add({
+            "doctor", "Check Atlas, PowerShell, Lua, image support and Everything", "atlas doctor [--json]",
+            {}, doctor, {"Checks the current environment and reports setup problems.", {}, {},
+                {{"atlas doctor --json", "Inspect diagnostics from a script."}}, "Configuration"}}); !status) return status;
+    if (auto status = registry.add({
             "run",
             "Run a Lua script with the Atlas API available",
             "atlas run <file.lua>",
-            {},
+            {"r"},
             run_script,
             {
                 "Executes the file in a fresh Lua 5.4 runtime and reports syntax or runtime errors safely.",
@@ -1159,7 +1282,7 @@ Status register_builtins(cli::Registry& registry) {
             "open",
             "Open a file, folder, or URL in its default Windows application",
             "atlas open <path-or-url>",
-            {},
+            {"o"},
             open_target,
             {
                 "Uses Windows Shell, like double-clicking the target in File Explorer.",
@@ -1177,7 +1300,7 @@ Status register_builtins(cli::Registry& registry) {
             "search",
             "Find indexed files and folders instantly through Everything",
             "atlas search [<query>] [options] [es-options]",
-            {"find"},
+            {"find", "s"},
             search,
             {
                 "With a simple query, asks Everything for fuzzy candidates and ranks the best filename matches locally. "
@@ -1190,6 +1313,7 @@ Status register_builtins(cli::Registry& registry) {
                 {
                     {"-h, --here", "Restrict a query to the current directory; without a query, browse it."},
                     {"-t, --tree", "Render local query results as a directory tree."},
+                    {"-P, --pick", "Select a match with the arrow keys and open with Enter."},
                     {"-F, --fuzzy", "Force fuzzy subsequence matching and relevance ranking for a literal query."},
                     {"-e, --exact", "Disable automatic fuzzy matching and use the native Everything expression unchanged."},
                     {"-f, --files", "Return files only."},
@@ -1256,7 +1380,7 @@ Status register_builtins(cli::Registry& registry) {
         "theme",
         "Inspect, select, and preview Atlas terminal themes",
         "atlas theme [list|set <name>|preview [name]|reload]",
-        {},
+        {"t"},
         theme_command,
         {
             "Themes are Lua files in ~/.atlas/themes and apply to both C++ and Lua commands.",

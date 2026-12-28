@@ -49,10 +49,11 @@ void append_run(std::string& output, const char value, const std::size_t count) 
 }
 
 std::string encode_sixel(const std::span<const std::uint8_t> pixels, const UINT width,
-                         const UINT height, const std::span<const WICColor> colors) {
+                         const UINT height, const std::span<const WICColor> colors,
+                         const UINT left_padding = 0) {
     std::string output;
     output.reserve(static_cast<std::size_t>(width) * height * 2);
-    output += "\x1bP0;1;0q\"1;1;" + std::to_string(width) + ';' + std::to_string(height);
+    output += "\x1bP0;1;0q\"1;1;" + std::to_string(width + left_padding * 2) + ';' + std::to_string(height);
     for (std::size_t index = 0; index < colors.size(); ++index) {
         const auto color = colors[index];
         const auto red = (color >> 16) & 0xff;
@@ -93,6 +94,7 @@ std::string encode_sixel(const std::span<const std::uint8_t> pixels, const UINT 
             }
             if (!any) continue;
             output += '#' + std::to_string(color);
+            append_run(output, '?', left_padding);
             for (std::size_t x = 0; x <= last;) {
                 auto end = x + 1;
                 while (end <= last && values[end] == values[x]) ++end;
@@ -145,11 +147,13 @@ Result<RenderedImage> render_image(const Ui& ui, const std::filesystem::path& pa
     }
     const auto& capabilities = ui.capabilities();
     const bool sixel = ui.color() && options.backend != ImageBackend::blocks &&
-        (capabilities.sixel || (options.backend == ImageBackend::sixel &&
-                               capabilities.vt && capabilities.is_tty));
+        (capabilities.sixel || options.backend == ImageBackend::sixel);
     const bool blocks = !sixel && ui.color() && ui.unicode();
-    const double detected_ratio = static_cast<double>(capabilities.cell_width) /
-                                  (std::max)(capabilities.cell_height, std::size_t{1});
+    const auto cell_width = std::clamp(options.cell_width.value_or(capabilities.cell_width),
+                                     std::size_t{1}, std::size_t{128});
+    const auto cell_height = std::clamp(options.cell_height.value_or(capabilities.cell_height),
+                                      std::size_t{1}, std::size_t{128});
+    const double detected_ratio = static_cast<double>(cell_width) / cell_height;
     const double ratio = sixel ? std::clamp(detected_ratio, 0.25, 1.0)
                                : std::clamp(options.cell_ratio, 0.25, 1.0);
     const auto max_width = std::clamp(options.max_width, std::size_t{1}, std::size_t{64});
@@ -163,7 +167,7 @@ Result<RenderedImage> render_image(const Ui& ui, const std::filesystem::path& pa
     } else if (options.width) {
         output_width = static_cast<UINT>(std::clamp(*options.width, std::size_t{1}, std::size_t{64}));
         rows = (std::max)(1u, static_cast<UINT>(std::round(output_width * aspect * ratio)));
-        rows = (std::min)(rows, 32u);
+        rows = (std::min)(rows, static_cast<UINT>(max_rows));
     } else if (options.height) {
         rows = static_cast<UINT>(std::clamp(*options.height, std::size_t{1}, std::size_t{32}));
         output_width = (std::max)(1u, static_cast<UINT>(std::round(rows / (aspect * ratio))));
@@ -180,15 +184,15 @@ Result<RenderedImage> render_image(const Ui& ui, const std::filesystem::path& pa
     // Windows Terminal reports legacy console font metrics, while Sixel pixels
     // are mapped to the pane's physical grid. Compensate for that difference so
     // a requested cell box occupies the same visual area as adjacent text.
-    constexpr double sixel_pixel_scale = 1.25;
+    const double sixel_pixel_scale = std::clamp(options.pixel_scale, 0.5, 2.0);
     const auto output_height = sixel
         ? static_cast<UINT>(std::round(rows *
-              static_cast<double>((std::max)(capabilities.cell_height, std::size_t{1})) *
+              static_cast<double>(cell_height) *
               sixel_pixel_scale))
         : rows * (blocks ? 2u : 1u);
     const auto pixel_width = sixel
         ? static_cast<UINT>(std::round(output_width *
-              static_cast<double>((std::max)(capabilities.cell_width, std::size_t{1})) *
+              static_cast<double>(cell_width) *
               sixel_pixel_scale))
         : output_width;
     ComPtr<IWICBitmapScaler> scaler;
@@ -225,7 +229,12 @@ Result<RenderedImage> render_image(const Ui& ui, const std::filesystem::path& pa
         result = palette->GetColors(count, colors.data(), &actual);
         if (FAILED(result)) return std::unexpected(Error{ErrorKind::io, image_error("read image palette", result)});
         colors.resize(actual);
-        return RenderedImage{{}, encode_sixel(pixels, pixel_width, output_height, colors), output_width, rows};
+        const auto viewport = std::clamp(options.viewport_width.value_or(output_width),
+                                         std::size_t{1}, std::size_t{1000});
+        const auto padding = options.center && viewport > output_width
+            ? static_cast<UINT>(std::round((viewport - output_width) * cell_width * sixel_pixel_scale / 2.0))
+            : 0u;
+        return RenderedImage{{}, encode_sixel(pixels, pixel_width, output_height, colors, padding), output_width, rows};
     }
 
     ComPtr<IWICFormatConverter> converter;
@@ -251,6 +260,9 @@ Result<RenderedImage> render_image(const Ui& ui, const std::filesystem::path& pa
     };
     for (UINT row = 0; row < output_height; row += blocks ? 2u : 1u) {
         std::string line;
+        const auto viewport = std::clamp(options.viewport_width.value_or(output_width),
+                                         std::size_t{1}, std::size_t{1000});
+        if (options.center && viewport > output_width) line.append((viewport - output_width) / 2, ' ');
         for (UINT column = 0; column < output_width; ++column) {
             const auto top = flatten(pixels[static_cast<std::size_t>(row) * output_width + column]);
             if (blocks) {

@@ -15,13 +15,17 @@ namespace atlas::win {
 
 struct ProcessOptions {
     bool capture_output{true};
+    bool capture_stdout{true};
+    bool capture_stderr{true};
     bool hidden{};
     std::optional<std::filesystem::path> working_directory;
+    std::optional<std::string> stdin_text;
     std::stop_token stop_token{};
     std::function<void(std::string_view)> on_stdout;
     std::function<void(std::string_view)> on_stderr;
-    // Use callbacks without retaining potentially unbounded stdout in memory.
+    // Callbacks run serially on the thread that called execute.
     bool collect_stdout{true};
+    bool collect_stderr{true};
 };
 
 struct ProcessResult {

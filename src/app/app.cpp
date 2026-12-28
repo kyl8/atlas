@@ -22,7 +22,7 @@
 namespace atlas {
 namespace {
 
-constexpr std::string_view version = "1.0.1";
+constexpr std::string_view version = ATLAS_VERSION;
 
 terminal::OutputOptions output_options(const cli::Invocation& invocation) {
     terminal::OutputOptions options;
@@ -40,8 +40,8 @@ terminal::OutputOptions output_options(const cli::Invocation& invocation) {
     return options;
 }
 
-std::unique_ptr<lua::Runtime> apply_user_theme(terminal::Ui& ui) {
-    if (!ui.human()) return nullptr;
+std::unique_ptr<lua::Runtime> apply_user_theme(terminal::Ui& ui, const bool doctor) {
+    if (!ui.human() && !doctor) return nullptr;
     auto atlas_directory = win::user_atlas_directory();
     if (!atlas_directory) return nullptr;
     const auto config = *atlas_directory / L"config.lua";
@@ -54,13 +54,12 @@ std::unique_ptr<lua::Runtime> apply_user_theme(terminal::Ui& ui) {
         return nullptr;
     }
     if (auto loaded = runtime->load_user_config(); !loaded) {
-        ui.warning("Could not load theme configuration; using the default theme");
-        if (ui.options().debug) ui.diagnostic(loaded.error().detail);
-        return nullptr;
+        if (!doctor) ui.warning(runtime->load_warnings.front());
+        return runtime;
     }
 
     auto theme = terminal::default_theme();
-    std::vector<std::string> warnings;
+    auto& warnings = runtime->load_warnings;
     const auto configured = runtime->configured_theme();
     const auto name = configured ? *configured : std::string("default");
     if (name != "default") {
@@ -80,7 +79,7 @@ std::unique_ptr<lua::Runtime> apply_user_theme(terminal::Ui& ui) {
     runtime->apply_theme_overrides(theme, warnings);
     runtime->apply_ui_config(theme, warnings);
     ui.set_theme(std::move(theme));
-    for (const auto& warning : warnings) ui.warning(warning);
+    if (!doctor) for (const auto& warning : warnings) ui.warning(warning);
     return runtime;
 }
 
@@ -96,10 +95,36 @@ void print_unknown_command(terminal::Ui& ui, const cli::Registry& registry, cons
     }
 }
 
-int run_command(const cli::Command& command, const cli::Invocation& invocation, terminal::Ui& ui) {
+int run_command(const cli::Command& command, const cli::Invocation& invocation, terminal::Ui& ui, lua::Runtime* runtime) {
     ui.diagnostic("Running command '" + command.name + "'");
-    cli::CommandContext context{ui};
-    const auto arguments = cli::normalize_options(command, invocation.arguments);
+    std::unique_ptr<lua::Runtime> owned;
+    if (!runtime && (command.name == "search" || command.name == "tools" || command.name == "theme" ||
+                     command.name == "setup" || command.name == "doctor")) {
+        owned = std::make_unique<lua::Runtime>(&ui);
+        runtime = owned.get();
+        if (!runtime->valid()) { ui.error(runtime->initialization_error()); return 1; }
+    }
+    cli::CommandContext context{ui, runtime};
+    const auto delimiter = std::ranges::find(invocation.arguments, "--");
+    const auto option_count = static_cast<std::size_t>(std::distance(invocation.arguments.begin(), delimiter));
+    auto arguments = cli::normalize_options(command, std::span(invocation.arguments).first(option_count));
+    auto specs = cli::option_specs(command.help.options);
+    for (const auto& child : command.help.subcommands) {
+        const auto child_specs = cli::option_specs(child.options);
+        specs.insert(specs.end(), child_specs.begin(), child_specs.end());
+    }
+    for (std::size_t index = 0; index < arguments.size(); ++index) {
+        const auto& argument = arguments[index];
+        if (argument == "--help") {
+            terminal::show_command_help(ui, command);
+            return 0;
+        }
+        const auto spec = std::ranges::find(specs, argument, &cli::OptionSpec::canonical);
+        if (spec != specs.end() && spec->takes_value) ++index;
+    }
+    if (delimiter != invocation.arguments.end()) {
+        arguments.insert(arguments.end(), std::next(delimiter), invocation.arguments.end());
+    }
     auto result = command.handler(context, arguments);
     if (!result) {
         ui.error(result.error());
@@ -117,8 +142,7 @@ int run(const std::span<const std::string_view> arguments) {
         if (auto registered = commands::register_builtins(registry); !registered) { std::cout << "[]\n"; return 0; }
         lua::Runtime runtime;
         if (runtime.valid()) {
-            static_cast<void>(runtime.load_user_extensions(true));
-            static_cast<void>(runtime.add_commands_to(registry));
+            static_cast<void>(runtime.load_user_extensions(registry));
         }
         const completion::DynamicProvider provider = [&](const std::string_view name,
                 const std::string_view current, const std::span<const std::string> completed)
@@ -198,7 +222,13 @@ int run(const std::span<const std::string_view> arguments) {
         }
         return 0;
     }
-    auto invocation = cli::parse(arguments);
+    cli::Registry registry;
+    if (auto registered = commands::register_builtins(registry); !registered) {
+        terminal::Ui({}).error(registered.error());
+        return 1;
+    }
+
+    auto invocation = cli::parse(arguments, &registry);
     if (!invocation) {
         terminal::Ui ui({});
         ui.error(invocation.error());
@@ -212,22 +242,19 @@ int run(const std::span<const std::string_view> arguments) {
         ui.line(line);
         return 0;
     }
-    auto lua_runtime = apply_user_theme(ui);
-
-    cli::Registry registry;
-    if (auto registered = commands::register_builtins(registry); !registered) {
-        ui.error(registered.error());
-        return 1;
-    }
+    const bool doctor = invocation->command == "doctor";
+    auto lua_runtime = apply_user_theme(ui, doctor);
 
     const auto load_lua_commands = [&]() -> Status {
         if (!lua_runtime) lua_runtime = std::make_unique<lua::Runtime>(&ui);
         if (!lua_runtime->valid()) return std::unexpected(lua_runtime->initialization_error());
         ui.diagnostic("Loading Lua extensions");
-        auto loaded = lua_runtime->load_user_extensions();
-        auto registered = lua_runtime->add_commands_to(registry);
-        if (!loaded) return loaded;
-        return registered;
+        const auto previous = lua_runtime->load_warnings.size();
+        auto loaded = lua_runtime->load_user_extensions(registry);
+        if (!doctor) {
+            for (auto i = previous; i < lua_runtime->load_warnings.size(); ++i) ui.warning(lua_runtime->load_warnings[i]);
+        }
+        return loaded;
     };
 
     if (invocation->command.empty()) {
@@ -288,8 +315,11 @@ int run(const std::span<const std::string_view> arguments) {
         print_unknown_command(ui, registry, invocation->command);
         return 2;
     }
+    if (doctor) {
+        if (auto loaded = load_lua_commands(); !loaded) { ui.error(loaded.error()); return 1; }
+    }
     if (const auto* command = registry.find(invocation->command)) {
-        return run_command(*command, *invocation, ui);
+        return run_command(*command, *invocation, ui, lua_runtime.get());
     }
 
     if (auto loaded = load_lua_commands(); !loaded) {
@@ -297,7 +327,7 @@ int run(const std::span<const std::string_view> arguments) {
         return 1;
     }
     if (const auto* command = registry.find(invocation->command)) {
-        return run_command(*command, *invocation, ui);
+        return run_command(*command, *invocation, ui, lua_runtime.get());
     }
 
     print_unknown_command(ui, registry, invocation->command);

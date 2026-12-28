@@ -5,6 +5,7 @@
 #include <Windows.h>
 
 #include <cstddef>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -33,7 +34,7 @@ class Terminal {
 public:
     explicit Terminal(ColorMode color_mode = ColorMode::automatic);
 
-    [[nodiscard]] const Capabilities& capabilities(Stream stream) const noexcept;
+    [[nodiscard]] Capabilities capabilities(Stream stream) const noexcept;
     [[nodiscard]] std::string styled(std::string_view text, const TextStyle& style, Stream stream) const;
     void write(Stream stream, std::string_view text, bool flush = false);
     void clear_line(Stream stream);
@@ -43,9 +44,12 @@ public:
 
 private:
     static Capabilities detect(HANDLE handle, int descriptor, ColorMode color_mode);
+    void refresh_size_locked() const;
 
-    Capabilities output_;
-    Capabilities error_;
+    mutable Capabilities output_;
+    mutable Capabilities error_;
+    mutable std::chrono::steady_clock::time_point last_size_check_;
+    mutable std::mutex capabilities_mutex_;
     mutable std::mutex mutex_;
 };
 

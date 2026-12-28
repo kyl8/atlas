@@ -44,30 +44,13 @@ Error theme_error(const std::string_view raw) {
     return error;
 }
 
-Result<std::filesystem::path> executable_directory() {
-    std::wstring buffer(512, L'\0');
-    for (;;) {
-        const auto written = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-        if (written == 0) {
-            const auto code = GetLastError();
-            return std::unexpected(Error{ErrorKind::windows, "Could not locate Atlas executable",
-                                         win::error_message(code), code});
-        }
-        if (written < buffer.size() - 1) {
-            buffer.resize(written);
-            return std::filesystem::path(buffer).parent_path();
-        }
-        buffer.resize(buffer.size() * 2);
-    }
-}
-
 Result<std::vector<std::filesystem::path>> theme_directories() {
     std::vector<std::filesystem::path> result;
     auto user = win::user_atlas_directory();
     if (!user) return std::unexpected(user.error());
     result.push_back(*user / L"themes");
-    auto executable = executable_directory();
-    if (executable) result.push_back(executable->parent_path() / L"share" / L"atlas" / L"themes");
+    auto executable = win::executable_path();
+    if (executable) result.push_back(executable->parent_path().parent_path() / L"share" / L"atlas" / L"themes");
     return result;
 }
 

@@ -1,0 +1,1 @@
+atlas.theme = "default"

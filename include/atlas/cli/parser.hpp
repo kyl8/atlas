@@ -36,7 +36,8 @@ struct Invocation {
     std::vector<std::string> arguments;
 };
 
-Result<Invocation> parse(std::span<const std::string_view> arguments);
+class Registry;
+Result<Invocation> parse(std::span<const std::string_view> arguments, const Registry* builtins = nullptr);
 std::span<const GlobalOptionSpec> global_options() noexcept;
 
 } // namespace atlas::cli

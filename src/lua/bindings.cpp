@@ -1,14 +1,22 @@
 #include "atlas/lua/runtime.hpp"
+#include "atlas/lua/errors.hpp"
 
 #include "atlas/platform/paths.hpp"
 #include "atlas/platform/process.hpp"
 #include "atlas/platform/shell.hpp"
 #include "atlas/platform/utf.hpp"
+#include "atlas/terminal/image.hpp"
+#include "atlas/terminal/formatter.hpp"
 #include "atlas/terminal/theme.hpp"
 #include "atlas/terminal/ui.hpp"
+#include "atlas/tools.hpp"
 
 #include <Windows.h>
 
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -16,6 +24,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -59,8 +68,156 @@ Result<std::filesystem::path> lua_path(const std::string_view path) {
     return win::resolve_path(path);
 }
 
+struct LuaExecOptions {
+    win::ProcessOptions process;
+    std::optional<sol::protected_function> stdout_callback;
+    std::optional<sol::protected_function> stderr_callback;
+    bool spinner{true};
+    std::string spinner_label;
+};
+
+Result<LuaExecOptions> lua_exec_options(const sol::optional<sol::table>& source,
+                                        const std::string_view executable) {
+    LuaExecOptions result;
+    result.spinner_label = "Running " + std::string(executable);
+    if (!source) return result;
+    const auto table = *source;
+    result.process.hidden = table.get_or("hidden", false);
+    result.process.capture_stdout = table.get_or("capture_stdout", result.process.capture_stdout);
+    result.process.capture_stderr = table.get_or("capture_stderr", result.process.capture_stderr);
+    if (const sol::optional<bool> collect = table["collect"]) {
+        result.process.collect_stdout = *collect;
+        result.process.collect_stderr = *collect;
+    }
+    result.process.collect_stdout = table.get_or("collect_stdout", result.process.collect_stdout);
+    result.process.collect_stderr = table.get_or("collect_stderr", result.process.collect_stderr);
+
+    const sol::object input = table["stdin"];
+    if (input != sol::nil) {
+        if (!input.is<std::string>()) {
+            return std::unexpected(Error{ErrorKind::usage, "atlas.exec stdin must be a string"});
+        }
+        result.process.stdin_text = input.as<std::string>();
+    }
+
+    const sol::object cwd = table["cwd"];
+    if (cwd != sol::nil) {
+        if (!cwd.is<std::string>()) {
+            return std::unexpected(Error{ErrorKind::usage, "atlas.exec cwd must be a string"});
+        }
+        auto path = lua_path(cwd.as<std::string>());
+        if (!path) return std::unexpected(path.error());
+        result.process.working_directory = std::move(*path);
+    }
+
+    const sol::object spinner = table["spinner"];
+    if (spinner != sol::nil) {
+        if (spinner.is<bool>()) result.spinner = spinner.as<bool>();
+        else if (spinner.is<std::string>()) result.spinner_label = spinner.as<std::string>();
+        else return std::unexpected(Error{ErrorKind::usage, "atlas.exec spinner must be a boolean or string"});
+    }
+
+    const auto callback = [&](const char* name, std::optional<sol::protected_function>& target) -> Status {
+        const sol::object value = table[name];
+        if (value == sol::nil) return {};
+        if (!value.is<sol::protected_function>()) {
+            return std::unexpected(Error{ErrorKind::usage,
+                std::string("atlas.exec ") + name + " must be a function"});
+        }
+        target = value.as<sol::protected_function>();
+        return {};
+    };
+    if (auto status = callback("on_stdout", result.stdout_callback); !status) return std::unexpected(status.error());
+    if (auto status = callback("on_stderr", result.stderr_callback); !status) return std::unexpected(status.error());
+    return result;
+}
+
+Error callback_error(const std::string_view stream, const std::string_view raw) {
+    const auto parsed = parse_error(raw);
+    return Error{ErrorKind::lua, "Lua " + std::string(stream) + " callback failed", parsed.message};
+}
+
 Result<std::string> path_utf8(const std::filesystem::path& path) {
     return win::narrow(path.native());
+}
+
+struct PickerItem {
+    std::string value;
+    std::string label;
+    std::string description;
+};
+
+std::string picker_text(std::string value) {
+    std::ranges::replace_if(value, [](const char character) {
+        return character == '\r' || character == '\n' || character == '\t';
+    }, ' ');
+    return value;
+}
+
+Result<std::vector<PickerItem>> picker_items(const sol::table& source) {
+    std::vector<PickerItem> items;
+    items.reserve(source.size());
+    for (std::size_t index = 1; index <= source.size(); ++index) {
+        const sol::object value = source[index];
+        PickerItem item;
+        if (value.is<std::string>()) {
+            item.value = value.as<std::string>();
+            item.label = item.value;
+        } else if (value.is<sol::table>()) {
+            const auto table = value.as<sol::table>();
+            item.value = table.get_or("value", table.get_or(1, std::string{}));
+            item.label = table.get_or("label", item.value);
+            item.description = table.get_or("description", std::string{});
+        } else {
+            return std::unexpected(Error{ErrorKind::usage,
+                "atlas.ui.pick items must be strings or tables"});
+        }
+        if (item.value.empty()) {
+            return std::unexpected(Error{ErrorKind::usage,
+                "atlas.ui.pick item values cannot be empty"});
+        }
+        item.label = picker_text(std::move(item.label));
+        item.description = picker_text(std::move(item.description));
+        items.push_back(std::move(item));
+    }
+    return items;
+}
+
+std::string color_hex(const terminal::Rgb color) {
+    constexpr char digits[] = "0123456789ABCDEF";
+    std::string value{"#000000"};
+    const auto write = [&](const std::size_t offset, const std::uint8_t byte) {
+        value[offset] = digits[byte >> 4];
+        value[offset + 1] = digits[byte & 0x0f];
+    };
+    write(1, color.red);
+    write(3, color.green);
+    write(5, color.blue);
+    return value;
+}
+
+void add_picker_color(std::vector<std::string>& values, const std::string_view name,
+                      const terminal::TextStyle& style) {
+    if (style.foreground) values.push_back(std::string(name) + ':' + color_hex(*style.foreground));
+}
+
+void add_picker_background(std::vector<std::string>& values, const std::string_view name,
+                           const terminal::TextStyle& style) {
+    if (style.background) values.push_back(std::string(name) + ':' + color_hex(*style.background));
+}
+
+Result<std::filesystem::path> picker_executable(Runtime& runtime) {
+    ToolLocationOptions options;
+    if (auto configured = runtime.configured_tool("fzf")) {
+        auto path = lua_path(*configured);
+        if (!path) return std::unexpected(path.error());
+        options.configured_path = std::move(*path);
+    }
+    if (auto directory = runtime.configured_tools_directory()) {
+        auto path = lua_path(*directory);
+        if (path) options.tools_directory = std::move(*path);
+    }
+    return locate_tool("fzf", options);
 }
 
 terminal::Ui& require_ui(terminal::Ui* ui) {
@@ -167,6 +324,15 @@ struct ProgressHandle {
     void set_total(const std::uint64_t total) const { if (value) value->set_total(total); }
     void set_current(const std::uint64_t current) const { if (value) value->set_current(current); }
     void set_speed(const double speed) const { if (value) value->set_speed(speed); }
+    void update(const sol::table& snapshot) const {
+        if (!value) return;
+        const auto current = snapshot.get_or("current", std::uint64_t{});
+        const auto total = snapshot.get_or("total", std::uint64_t{});
+        const auto eta = snapshot.get<sol::optional<double>>("eta");
+        value->update(current, total, snapshot.get_or("speed", 0.0),
+            snapshot.get_or("label", std::string{"Downloading"}), snapshot.get_or("estimated", false),
+            eta ? std::optional<double>{*eta} : std::nullopt);
+    }
     void finish(const sol::optional<std::string>& message) {
         if (value) value->finish(message.value_or(""));
     }
@@ -233,16 +399,35 @@ void Runtime::register_api() {
 
     atlas.set_function("exec", [this](const std::string& executable,
                                       const sol::optional<sol::table>& source_arguments,
+                                      const sol::optional<sol::table>& source_options,
                                       sol::this_state state) -> LuaResult {
         sol::state_view lua(state);
         auto wide_executable = win::widen(executable);
         if (!wide_executable) return lua_failure(lua, wide_executable.error());
         auto arguments = process_arguments(source_arguments);
         if (!arguments) return lua_failure(lua, arguments.error());
-        auto activity = ui_ ? ui_->spinner("Running " + executable) : nullptr;
-        auto result = win::execute(*wide_executable, *arguments);
-        if (!result) return lua_failure(lua, result.error());
+        auto options = lua_exec_options(source_options, executable);
+        if (!options) return lua_failure(lua, options.error());
+        std::optional<Error> stream_error;
+        const auto bind_callback = [&](const std::optional<sol::protected_function>& source,
+                                       const std::string_view stream) -> std::function<void(std::string_view)> {
+            if (!source) return {};
+            return [handler = *source, &stream_error, stream](const std::string_view chunk) mutable {
+                if (stream_error) return;
+                auto invocation = handler(std::string(chunk));
+                if (invocation.valid()) return;
+                const sol::error error = invocation;
+                stream_error = callback_error(stream, error.what());
+                throw std::runtime_error(stream_error->message);
+            };
+        };
+        options->process.on_stdout = bind_callback(options->stdout_callback, "stdout");
+        options->process.on_stderr = bind_callback(options->stderr_callback, "stderr");
+        auto activity = ui_ && options->spinner ? ui_->spinner(options->spinner_label) : nullptr;
+        auto result = win::execute(*wide_executable, *arguments, options->process);
         if (activity) activity->finish();
+        if (stream_error) return lua_failure(lua, *stream_error);
+        if (!result) return lua_failure(lua, result.error());
         auto output = lua.create_table_with(
             "exit_code", result->exit_code,
             "stdout", result->stdout_text,
@@ -330,6 +515,9 @@ void Runtime::register_api() {
                                           win::error_message(code), code});
         }
         return lua_success(lua, true);
+    });
+    atlas.set_function("sleep", [](const int milliseconds) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp(milliseconds, 0, 60'000)));
     });
 
     auto fs = state_->create_table();
@@ -493,6 +681,20 @@ void Runtime::bind_ui() {
     atlas["ui"] = ui;
     ui.set_function("human", [this]() { return require_ui(ui_).human(); });
     ui.set_function("json", [this]() { return require_ui(ui_).json(); });
+    ui.set_function("interactive", [this]() { return require_ui(ui_).interactive(); });
+    ui.set_function("capabilities", [this](sol::this_state state) {
+        sol::state_view lua(state);
+        const auto& caps = require_ui(ui_).capabilities();
+        auto result = lua.create_table();
+        result["is_tty"] = caps.is_tty;
+        result["unicode"] = caps.unicode;
+        result["sixel"] = caps.sixel;
+        result["width"] = caps.width;
+        result["height"] = caps.height;
+        result["cell_width"] = caps.cell_width;
+        result["cell_height"] = caps.cell_height;
+        return result;
+    });
     ui.set_function("data", [this](const std::string& text) { require_ui(ui_).data(text); });
     ui.new_usertype<SpinnerHandle>("Spinner", sol::no_constructor,
         "finish", &SpinnerHandle::finish);
@@ -500,6 +702,7 @@ void Runtime::bind_ui() {
         "set_total", &ProgressHandle::set_total,
         "set_current", &ProgressHandle::set_current,
         "set_speed", &ProgressHandle::set_speed,
+        "update", &ProgressHandle::update,
         "finish", &ProgressHandle::finish);
     ui.set_function("info", [this](const std::string& message) { require_ui(ui_).info(message); });
     ui.set_function("success", [this](const std::string& message) { require_ui(ui_).success(message); });
@@ -517,11 +720,307 @@ void Runtime::bind_ui() {
     ui.set_function("table", [this](const sol::table& headers, const sol::table& rows) {
         require_ui(ui_).table(ui_table(headers, rows));
     });
+    ui.set_function("list", [this](const sol::table& rows) {
+        sol::table headers = state_->create_table();
+        std::size_t columns = 0;
+        for (std::size_t index = 1; index <= rows.size(); ++index) {
+            const sol::object row = rows[index];
+            if (row.is<sol::table>()) columns = (std::max)(columns, row.as<sol::table>().size());
+        }
+        for (std::size_t column = 1; column <= columns; ++column) headers[column] = "";
+        require_ui(ui_).list(ui_table(headers, rows).rows);
+    });
+    ui.set_function("format_size", [](const std::uint64_t bytes) { return terminal::format_filesize(bytes); });
+    ui.set_function("format_duration", [](const double milliseconds) {
+        const auto bounded = std::isfinite(milliseconds) ? std::clamp(milliseconds, 0.0, 1e12) : 0.0;
+        return terminal::format_duration(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::duration<double, std::milli>(bounded)));
+    });
+    ui.set_function("monotonic_ms", [] {
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    });
     ui.set_function("spinner", [this](const std::string& message) {
         return SpinnerHandle{require_ui(ui_).spinner(message)};
     });
     ui.set_function("progress", [this](const std::string& message) {
         return ProgressHandle{require_ui(ui_).progress(message)};
+    });
+    ui.set_function("image", [this](const std::string& source,
+                                     const sol::optional<sol::table>& source_options,
+                                     sol::this_state state) -> LuaResult {
+        sol::state_view lua(state);
+        auto path = lua_path(source);
+        if (!path) return lua_failure(lua, path.error());
+
+        terminal::ImageOptions options;
+        if (source_options) {
+            const auto positive = [&](const char* name, const std::size_t fallback) {
+                return static_cast<std::size_t>(std::max(1, source_options->get_or(name,
+                    static_cast<int>(fallback))));
+            };
+            options.max_width = positive("max_width", options.max_width);
+            options.max_height = positive("max_height", options.max_height);
+            const auto width = source_options->get_or("width", 0);
+            const auto height = source_options->get_or("height", 0);
+            if (width > 0) options.width = static_cast<std::size_t>(width);
+            if (height > 0) options.height = static_cast<std::size_t>(height);
+            const auto cell_width = source_options->get_or("cell_width", 0);
+            const auto cell_height = source_options->get_or("cell_height", 0);
+            if (cell_width > 0) options.cell_width = static_cast<std::size_t>(cell_width);
+            if (cell_height > 0) options.cell_height = static_cast<std::size_t>(cell_height);
+            options.pixel_scale = source_options->get_or("pixel_scale", options.pixel_scale);
+            options.center = source_options->get_or("center", options.center);
+            const auto viewport_width = source_options->get_or("viewport_width", 0);
+            if (viewport_width > 0) options.viewport_width = static_cast<std::size_t>(viewport_width);
+            const auto backend = source_options->get_or("backend", std::string{"auto"});
+            if (backend == "auto") options.backend = terminal::ImageBackend::automatic;
+            else if (backend == "sixel") options.backend = terminal::ImageBackend::sixel;
+            else if (backend == "blocks") options.backend = terminal::ImageBackend::blocks;
+            else return lua_failure(lua, Error{ErrorKind::usage,
+                "atlas.ui.image backend must be auto, sixel, or blocks"});
+        }
+
+        auto rendered = terminal::render_image(require_ui(ui_), *path, options);
+        if (!rendered) return lua_failure(lua, rendered.error());
+        if (rendered->native()) {
+            require_ui(ui_).data(rendered->sixel);
+            require_ui(ui_).data("\n");
+        } else {
+            for (const auto& line : rendered->lines) require_ui(ui_).data_line(line);
+        }
+        auto result = lua.create_table();
+        result["width"] = rendered->width;
+        result["height"] = rendered->height;
+        result["native"] = rendered->native();
+        return lua_success(lua, std::move(result));
+    });
+    ui.set_function("pick", [this](const sol::table& source_items,
+                                    const sol::optional<sol::table>& source_options,
+                                    sol::this_state state) -> LuaResult {
+        sol::state_view lua(state);
+        auto& atlas_ui = require_ui(ui_);
+        if (!atlas_ui.interactive()) {
+            return lua_failure(lua, Error{ErrorKind::usage,
+                "atlas.ui.pick requires an interactive terminal"});
+        }
+        auto items = picker_items(source_items);
+        if (!items) return lua_failure(lua, items.error());
+        auto executable = picker_executable(*this);
+        if (!executable) return lua_failure(lua, executable.error());
+
+        bool multi = false;
+        bool adaptive_height = true;
+        bool page_navigation = false;
+        int initial_index = 1;
+        std::string prompt{"Select > "};
+        std::string header;
+        std::string query;
+        std::string border;
+        std::string margin;
+        std::string padding;
+        std::string list_label;
+        std::string input_label;
+        std::string header_label;
+        std::string border_label;
+        std::string footer;
+        std::string preview_command;
+        std::string preview_window;
+        std::string preview_label;
+        std::vector<std::string> expected_keys;
+        int height = 70;
+        int min_height = 8;
+        int height_lines = 0;
+        if (source_options) {
+            multi = source_options->get_or("multi", multi);
+            adaptive_height = source_options->get_or("adaptive_height", adaptive_height);
+            page_navigation = source_options->get_or("page_navigation", page_navigation);
+            initial_index = std::clamp(source_options->get_or("initial_index", initial_index), 1,
+                                      static_cast<int>((std::max)(items->size(), std::size_t{1})));
+            prompt = source_options->get_or("prompt", prompt);
+            header = source_options->get_or("header", header);
+            query = source_options->get_or("query", query);
+            border = source_options->get_or("border", border);
+            margin = source_options->get_or("margin", margin);
+            padding = source_options->get_or("padding", padding);
+            list_label = source_options->get_or("list_label", list_label);
+            input_label = source_options->get_or("input_label", input_label);
+            header_label = source_options->get_or("header_label", header_label);
+            border_label = source_options->get_or("border_label", border_label);
+            footer = source_options->get_or("footer", footer);
+            height = std::clamp(source_options->get_or("height", height), 20, 100);
+            min_height = std::clamp(source_options->get_or("min_height", min_height), 1, 200);
+            height_lines = source_options->get_or("height_lines", height_lines);
+            if (height_lines < 0 || height_lines > 200) {
+                return lua_failure(lua, Error{ErrorKind::usage,
+                    "atlas.ui.pick height_lines must be between 0 and 200"});
+            }
+            const sol::object preview = (*source_options)["preview"];
+            if (preview.is<std::string>()) preview_command = preview.as<std::string>();
+            else if (preview.is<sol::table>()) {
+                const auto values = preview.as<sol::table>();
+                preview_command = values.get_or("command", std::string{});
+                preview_window = values.get_or("window", std::string{});
+                preview_label = values.get_or("label", std::string{});
+            } else if (preview != sol::nil) {
+                return lua_failure(lua, Error{ErrorKind::usage,
+                    "atlas.ui.pick preview must be a command string or table"});
+            }
+            if (preview_command.find_first_of("\r\n") != std::string::npos) {
+                return lua_failure(lua, Error{ErrorKind::usage,
+                    "atlas.ui.pick preview command cannot contain newlines"});
+            }
+            const sol::object expect = (*source_options)["expect"];
+            if (expect != sol::nil) {
+                if (!expect.is<sol::table>()) {
+                    return lua_failure(lua, Error{ErrorKind::usage,
+                        "atlas.ui.pick expect must be a table of key names"});
+                }
+                const auto keys = expect.as<sol::table>();
+                expected_keys.reserve(keys.size());
+                for (std::size_t index = 1; index <= keys.size(); ++index) {
+                    const sol::object key = keys[index];
+                    if (!key.is<std::string>()) {
+                        return lua_failure(lua, Error{ErrorKind::usage,
+                            "atlas.ui.pick expect entries must be strings"});
+                    }
+                    auto name = key.as<std::string>();
+                    const auto valid = !name.empty() && std::ranges::all_of(name, [](const char value) {
+                        return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z')
+                            || (value >= '0' && value <= '9') || value == '-';
+                    });
+                    if (!valid) {
+                        return lua_failure(lua, Error{ErrorKind::usage,
+                            "atlas.ui.pick expect contains an invalid key name"});
+                    }
+                    expected_keys.push_back(std::move(name));
+                }
+            }
+        }
+
+        std::string input;
+        for (std::size_t index = 0; index < items->size(); ++index) {
+            input += std::to_string(index);
+            input.push_back('\t');
+            input += (*items)[index].label;
+            if (!(*items)[index].description.empty()) {
+                input.push_back('\t');
+                input += (*items)[index].description;
+            }
+            input.push_back('\n');
+        }
+
+        std::vector<std::string> arguments{
+            "--delimiter=\t", "--with-nth=2..", "--layout=reverse",
+            "--height=" + (height_lines > 0 ? std::to_string(height_lines)
+                : (adaptive_height ? "~" : "") + std::to_string(height) + '%'),
+            "--min-height=" + std::to_string(min_height), "--info=inline-right",
+            "--prompt=" + picker_text(std::move(prompt)), "--pointer=>", "--marker=*",
+            "--bind=ctrl-a:select-all,ctrl-d:deselect-all"};
+        if (multi) arguments.emplace_back("--multi");
+        if (page_navigation) arguments.emplace_back("--bind=left:page-up,right:page-down");
+        if (initial_index > 1) {
+            arguments.emplace_back("--bind=start:pos(" + std::to_string(initial_index) + ')');
+        }
+        if (!expected_keys.empty()) {
+            std::string expect{"--expect="};
+            for (std::size_t index = 0; index < expected_keys.size(); ++index) {
+                if (index != 0) expect.push_back(',');
+                expect += expected_keys[index];
+            }
+            arguments.push_back(std::move(expect));
+        }
+        if (!header.empty()) arguments.push_back("--header=" + picker_text(std::move(header)));
+        if (!query.empty()) arguments.push_back("--query=" + picker_text(std::move(query)));
+        if (!border.empty()) arguments.push_back("--border=" + picker_text(std::move(border)));
+        if (!margin.empty()) arguments.push_back("--margin=" + picker_text(std::move(margin)));
+        if (!padding.empty()) arguments.push_back("--padding=" + picker_text(std::move(padding)));
+        if (!list_label.empty()) arguments.push_back("--list-label=" + picker_text(std::move(list_label)));
+        if (!input_label.empty()) arguments.push_back("--input-label=" + picker_text(std::move(input_label)));
+        if (!header_label.empty()) arguments.push_back("--header-label=" + picker_text(std::move(header_label)));
+        if (!border_label.empty()) arguments.push_back("--border-label=" + picker_text(std::move(border_label)));
+        if (!footer.empty()) arguments.push_back("--footer=" + picker_text(std::move(footer)));
+        if (!preview_command.empty()) {
+            arguments.push_back("--preview=" + preview_command);
+            arguments.emplace_back("--bind=resize:refresh-preview");
+            if (!preview_window.empty()) arguments.push_back("--preview-window=" + picker_text(std::move(preview_window)));
+            if (!preview_label.empty()) arguments.push_back("--preview-label=" + picker_text(std::move(preview_label)));
+        }
+        if (atlas_ui.color()) {
+            std::vector<std::string> colors;
+            const auto& theme = atlas_ui.theme();
+            add_picker_color(colors, "fg", theme[terminal::StyleToken::primary]);
+            add_picker_color(colors, "fg+", theme[terminal::StyleToken::selection]);
+            add_picker_color(colors, "hl", theme[terminal::StyleToken::highlight]);
+            add_picker_color(colors, "hl+", theme[terminal::StyleToken::accent]);
+            add_picker_color(colors, "prompt", theme[terminal::StyleToken::accent]);
+            add_picker_color(colors, "pointer", theme[terminal::StyleToken::selection]);
+            add_picker_color(colors, "marker", theme[terminal::StyleToken::success]);
+            add_picker_color(colors, "info", theme[terminal::StyleToken::muted]);
+            add_picker_color(colors, "border", theme[terminal::StyleToken::table_border]);
+            add_picker_color(colors, "header", theme[terminal::StyleToken::secondary]);
+            add_picker_color(colors, "footer", theme[terminal::StyleToken::muted]);
+            add_picker_color(colors, "label", theme[terminal::StyleToken::accent]);
+            add_picker_color(colors, "gutter", theme[terminal::StyleToken::subtle]);
+            add_picker_background(colors, "bg+", theme[terminal::StyleToken::selection]);
+            if (!colors.empty()) {
+                std::string color_argument{"--color="};
+                for (std::size_t index = 0; index < colors.size(); ++index) {
+                    if (index != 0) color_argument.push_back(',');
+                    color_argument += colors[index];
+                }
+                arguments.push_back(std::move(color_argument));
+            }
+        } else {
+            arguments.emplace_back("--no-color");
+        }
+
+        std::vector<std::wstring> wide_arguments;
+        wide_arguments.reserve(arguments.size());
+        for (const auto& argument : arguments) {
+            auto wide = win::widen(argument);
+            if (!wide) return lua_failure(lua, wide.error());
+            wide_arguments.push_back(std::move(*wide));
+        }
+        win::ProcessOptions options;
+        options.stdin_text = std::move(input);
+        options.capture_stderr = false;
+        options.collect_stderr = false;
+        auto selected = win::execute(executable->native(), wide_arguments, options);
+        if (!selected) return lua_failure(lua, selected.error());
+
+        auto output = lua.create_table();
+        if (selected->exit_code == 1 || selected->exit_code == 130) return lua_success(lua, std::move(output));
+        if (selected->exit_code != 0) {
+            return lua_failure(lua, Error{ErrorKind::process,
+                "fzf could not complete the selection", "exit code " + std::to_string(selected->exit_code)});
+        }
+        std::size_t output_index = 1;
+        std::size_t offset = 0;
+        bool read_expected_key = !expected_keys.empty();
+        while (offset < selected->stdout_text.size()) {
+            const auto end = selected->stdout_text.find('\n', offset);
+            auto line = std::string_view(selected->stdout_text).substr(offset,
+                end == std::string::npos ? std::string::npos : end - offset);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (read_expected_key) {
+                output["key"] = std::string(line);
+                read_expected_key = false;
+                if (end == std::string::npos) break;
+                offset = end + 1;
+                continue;
+            }
+            const auto separator = line.find('\t');
+            if (separator != std::string_view::npos) line = line.substr(0, separator);
+            std::size_t index = 0;
+            const auto parsed = std::from_chars(line.data(), line.data() + line.size(), index);
+            if (parsed.ec == std::errc{} && parsed.ptr == line.data() + line.size() && index < items->size()) {
+                output[output_index++] = (*items)[index].value;
+            }
+            if (end == std::string::npos) break;
+            offset = end + 1;
+        }
+        return lua_success(lua, std::move(output));
     });
 
     constexpr struct SemanticBinding { std::string_view name; terminal::StyleToken token; } semantic_bindings[] = {
