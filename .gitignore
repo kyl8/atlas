@@ -28,5 +28,7 @@ compile_commands.json
 
 # Local tooling and operating-system files
 /.atlas/
+/scripts/plugins/*/cache/
+/scripts/plugins/*/*.ini
 .DS_Store
 Thumbs.db

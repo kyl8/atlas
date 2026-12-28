@@ -3,8 +3,8 @@ param([string]$Archive, [switch]$SessionOnly)
 
 & {
     $ErrorActionPreference = 'Stop'
-    $version = '1.1.0'
-    $sha256 = '18F818F15D3AA97AF55B3F3F0635CFF707078E6275DFE09F1ACCA3ED69499A15'
+    $version = '1.2.0'
+    $sha256 = 'CC5CF7815BCA9D9DEACCA3D38E7F3657D170048F1FDE423E6EA6D57C227F4581'
     if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitOperatingSystem) {
         throw 'Atlas requires 64-bit Windows.'
     }
@@ -49,9 +49,19 @@ param([string]$Archive, [switch]$SessionOnly)
         foreach ($folder in 'commands','plugins','themes','data','tools') {
             $null = New-Item -ItemType Directory -Force -Path (Join-Path $config $folder)
         }
-        $project = Join-Path $config 'commands\project.lua'
-        if (!(Test-Path -LiteralPath $project)) {
-            [IO.File]::Copy((Join-Path $target 'share\atlas\commands\project.lua'), $project)
+        $bundle = Join-Path $target 'share\atlas'
+        foreach ($name in 'project','agy','download','kew') {
+            # Preserve local extensions as a unit, including intentionally disabled plugins.
+            if ((Test-Path -LiteralPath "$config\commands\$name.lua") -or
+                (Test-Path -LiteralPath "$config\plugins\$name.lua") -or
+                (Test-Path -LiteralPath "$config\disabled-plugins\$name.lua")) { continue }
+            if ($name -in 'project','agy') {
+                [IO.File]::Copy("$bundle\commands\$name.lua", "$config\commands\$name.lua")
+            } else {
+                if (Test-Path -LiteralPath "$config\plugins\$name") { continue }
+                Copy-Item -LiteralPath "$bundle\plugins\$name" -Destination "$config\plugins" -Recurse
+                [IO.File]::Copy("$bundle\plugins\$name.lua", "$config\plugins\$name.lua")
+            }
         }
 
         function Get-AtlasUpdatedPath([string]$Value) {

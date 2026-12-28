@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(atlas VERSION 1.1.0 LANGUAGES CXX)
+project(atlas VERSION 1.2.0 LANGUAGES CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "Atlas currently supports Windows only")
@@ -56,6 +56,7 @@ endif()
 install(TARGETS atlas RUNTIME DESTINATION bin)
 install(DIRECTORY themes/ DESTINATION share/atlas/themes)
 install(DIRECTORY scripts/commands/ DESTINATION share/atlas/commands)
+install(DIRECTORY scripts/plugins/ DESTINATION share/atlas/plugins FILES_MATCHING PATTERN "*.lua")
 install(DIRECTORY scripts/shell/ DESTINATION share/atlas/shell)
 install(FILES THIRD_PARTY_NOTICES.md DESTINATION share/atlas)
 
@@ -98,5 +99,6 @@ if(BUILD_TESTING)
     atlas_powershell_test(tools tools_search_contract "$<TARGET_FILE:atlas_test_helper>" "${CMAKE_CURRENT_BINARY_DIR}")
     atlas_powershell_test(ui ui_contract "$<TARGET_FILE:atlas_test_helper>" "$<TARGET_FILE:atlas_console_probe>"
         "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
+    atlas_powershell_test(plugins plugins)
     atlas_powershell_test(integration integration "$<TARGET_FILE:atlas_test_helper>" "$<TARGET_FILE:atlas_console_probe>")
 endif()

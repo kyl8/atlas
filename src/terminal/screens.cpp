@@ -460,7 +460,7 @@ void show_theme_preview(Ui& ui) {
     samples("Semantic states", semantics);
     const std::pair<StyleToken, std::string_view> values[]{
         {filename, "main.cpp"}, {directory, "D:\\Dev\\Atlas"}, {path, "D:\\Dev\\Atlas\\src\\main.cpp"},
-        {url, "https://example.com"}, {command, "atlas search waluna"},
+        {url, "https://example.com"}, {command, "atlas search example"},
         {number, "1,284 files"}, {date, "Sep 04 02:14"}, {duration, "318 ms"}, {size, "42.8 MB"},
         {table_header, "NAME  LOCATION  SIZE"}, {table_border, "--------------------"},
         {spinner, "Working / indeterminate"}};

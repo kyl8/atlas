@@ -6,6 +6,10 @@ Atlas embeds Lua 5.4 through sol2. Lua handles configuration, user commands, plu
 
 Atlas reads `%USERPROFILE%/.atlas/config.lua` when configuration is needed. It then loads `.lua` files from `.atlas/commands` and `.atlas/plugins` when a command, help page, or home screen needs them. Files are executed with protected calls; a bad script becomes an Atlas error instead of a crash. `atlas --version` stays on the fast C++ path.
 
+## Tools and output
+
+`atlas.which("ffmpeg")` returns an executable path or `nil, reason`. It checks `atlas.tools`, PATH, then `atlas.tools_dir` or the default `~/.atlas/tools`. Ambiguous matches in the tools directory require an explicit path. `atlas.executable` gives the path of the running Atlas binary, which is useful for picker previews. `atlas.json_string(value)` quotes and escapes a string for JSON output.
+
 ## Commands
 
 Register metadata so help and completion know how to describe the command:

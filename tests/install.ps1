@@ -14,9 +14,17 @@ $null = New-Item -ItemType Directory -Path (Split-Path $profileFile),(Split-Path
 Push-Location
 try {
     . $installer -Archive $Zip -SessionOnly
+    $diag = atlas doctor --json | ConvertFrom-Json
+    if ($diag.issues.Count -ne 0) { throw 'Packaged plugins did not load' }
+    if ((atlas ytdl providers --json | ConvertFrom-Json) -notcontains 'youtube') { throw 'Missing download plugin' }
+    if ((atlas kew path --json | ConvertFrom-Json) -notlike '*/Music') { throw 'Missing Kew plugin' }
+    $customFile = Join-Path $root '.atlas\plugins\download\config.lua'
+    [IO.File]::AppendAllText($customFile, [Environment]::NewLine + '-- local changes')
+    $customHash = (Get-FileHash -LiteralPath $customFile).Hash
     $path = $env:Path
     $profileHash = (Get-FileHash -LiteralPath $profileFile).Hash
     . $installer -Archive $Zip -SessionOnly
+    if ((Get-FileHash -LiteralPath $customFile).Hash -ne $customHash) { throw 'Custom plugin was replaced' }
     if ($userPath -cne [Environment]::GetEnvironmentVariable('Path', 'User') -or $path -cne $env:Path) {
         throw 'Repeated installation changed PATH'
     }

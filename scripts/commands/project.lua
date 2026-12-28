@@ -61,13 +61,18 @@ local function sorted(records, filter)
     return result
 end
 
+local function path_key(value)
+    return (value:gsub("/", "\\"):gsub("\\+$", ""):lower())
+end
+
 local function read_store()
     if not must(fs.exists(store)) then return {}, "" end
-    local source = must(fs.read(store))
+    local original = must(fs.read(store))
+    local source = original:gsub("^\239\187\191", ""):gsub("\r\n", "\n")
     if source:sub(1, #header) ~= header or source:sub(-1) ~= "\n" then
         fail("Invalid project database; existing data was preserved: " .. store)
     end
-    local records = {}
+    local records, paths = {}, {}
     for line in source:sub(#header + 1):gmatch("([^\n]*)\n") do
         local encoded_name, encoded_path, created, updated = line:match("^([0-9a-f]+)\t([0-9a-f]+)\t(%d+)\t(%d+)$")
         if not encoded_name then fail("Invalid record in " .. store .. "; existing data was preserved") end
@@ -77,9 +82,12 @@ local function read_store()
             or not math.tointeger(record.updated) or records[name_key(record.name)] then
             fail("Invalid or duplicate record in " .. store)
         end
+        local key = path_key(record.path)
+        if paths[key] then fail("Duplicate directory in " .. store .. "; existing data was preserved") end
+        paths[key] = true
         records[name_key(record.name)] = record
     end
-    return records, source
+    return records, original
 end
 
 local function save(records, previous)
@@ -98,26 +106,16 @@ local function lookup(records, key)
     return record
 end
 
-local function same_path(a, b)
-    return a:gsub("/", "\\"):gsub("\\+$", ""):lower()
-        == b:gsub("/", "\\"):gsub("\\+$", ""):lower()
-end
-
 local function unique_path(records, path, except)
+    local candidate = path_key(path)
     for key, record in pairs(records) do
-        if key ~= except and same_path(record.path, path) then
+        if key ~= except and path_key(record.path) == candidate then
             fail("This directory is already registered as '" .. record.name .. "'.", 2)
         end
     end
 end
 
-local function json_string(value)
-    return '"' .. value:gsub('[%z\1-\31\\"]', function(c)
-        if c == '"' then return '\\"' end
-        if c == '\\' then return '\\\\' end
-        return string.format("\\u%04x", c:byte())
-    end) .. '"'
-end
+local json_string = atlas.json_string
 
 local function json_record(record)
     local value = '{"name":' .. json_string(record.name) .. ',"path":' .. json_string(record.path)
@@ -303,14 +301,14 @@ local help = {
         { "--quiet", "Suppress success messages; errors and requested data remain visible." },
     },
     examples = {
-        { 'atlas project add "D:\\Dev\\Waluna"', "Register Waluna using its folder name." },
+        { 'atlas project add "D:\\Dev\\Demo"', "Register Demo using its folder name." },
         { 'atlas project add . --name atlas', "Register the current directory as atlas." },
-        { 'atlas project waluna', "Open waluna in File Explorer." },
-        { 'atlas project waluna -g', "Open a new Windows Terminal window in waluna's directory." },
-        { 'atlas project waluna -gs', "Change this PowerShell session to waluna's directory (shell integration)." },
-        { 'atlas project update waluna "D:\\Work\\Waluna"', "Update a registration after moving the directory." },
-        { 'atlas project rename waluna waluna-app', "Choose another shortcut." },
-        { 'atlas project remove waluna-app', "Remove only the shortcut." },
+        { 'atlas project demo', "Open demo in File Explorer." },
+        { 'atlas project demo -g', "Open a new Windows Terminal window in demo's directory." },
+        { 'atlas project demo -gs', "Change this PowerShell session to demo's directory (shell integration)." },
+        { 'atlas project update demo "D:\\Work\\Demo"', "Update a registration after moving the directory." },
+        { 'atlas project rename demo demo-app', "Choose another shortcut." },
+        { 'atlas project remove demo-app', "Remove only the shortcut." },
         { 'Set-Location -LiteralPath (atlas project path atlas)', "Change this PowerShell session to the project directory." },
     },
     subcommands = {
@@ -364,4 +362,4 @@ atlas.command("projects", function(args)
     return handler(values)
 end, { description="List registered projects (shortcut for project list)", category="Development", usage="atlas projects [filter]",
     arguments={{name="filter", completion="projects"}},
-    examples={{"atlas projects", "List all project shortcuts."}, {"atlas projects waluna", "Filter by name or path."}} })
+    examples={{"atlas projects", "List all project shortcuts."}, {"atlas projects demo", "Filter by name or path."}} })

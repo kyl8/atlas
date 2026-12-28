@@ -19,7 +19,7 @@ Run `atlas doctor` for the executable, PowerShell integration, configuration, th
 Atlas follows [CLI Guidelines](https://clig.dev/): explicit commands, useful defaults, readable help, predictable pipes, and compatible changes. Short aliases are registered explicitly, never guessed from prefixes. `s`, `o`, `t`, `r`, and `c` mean `search`, `open`, `theme`, `run`, and `completion`. Existing names and flags remain valid.
 
 ```powershell
-atlas s waluna -f -n 20
+atlas s example -f -n 20
 atlas o .
 atlas t set monokai
 atlas r cleanup.lua
@@ -35,10 +35,10 @@ Lua commands can use the same registry aliases and grouped short flags; no shell
 `atlas search <query>` searches indexed files and folders with Everything. Literal names receive Atlas fuzzy ranking; expressions such as `*.cpp` and `ext:lua` keep Everything's native behavior.
 
 ```powershell
-atlas search waluna
+atlas search example
 atlas search "*.cpp" --files -n 20
-atlas search waluna --here
-atlas search waluna --here --tree
+atlas search example --here
+atlas search example --here --tree
 atlas search main --exact
 atlas search main --pick
 ```
@@ -60,6 +60,26 @@ atlas search main --pick
 `atlas theme` lists themes, `atlas theme set <name>` selects one, and `atlas theme preview [name]` previews it. `atlas completion powershell|bash|zsh|fish` prints a shell adapter. `atlas run <file.lua>` executes one Lua script in a fresh runtime.
 
 The bundled project script includes `atlas cd <project>`. Dot-source `share/atlas/shell/atlas.ps1` from your installation to change the current PowerShell directory. Without that wrapper, the command prints the saved path. The wrapper also supports the original `project <name> -gs` syntax.
+
+## Bundled Lua scripts
+
+The PowerShell installer adds missing commands and plugins to `~/.atlas`. It preserves existing scripts, plugin folders and disabled entry points. The release ZIP also contains the original scripts in `share/atlas`. External tools are separate installations.
+
+| Command | What it does |
+| --- | --- |
+| `atlas dl doctor` | Check yt-dlp, FFmpeg, ffprobe and optional tools. |
+| `atlas ytdl search "example" --json` | Search without downloading. Use `--provider soundcloud` or `--provider all` to change providers. |
+| `atlas dl <url> --here` | Save authorized media in the current folder. Use `--single`, `--items 1,3` or `--all` to control playlists. |
+| `atlas download config` | Show the current preset. Use `atlas dl config set search.limit 10` to save a preference. |
+| `atlas kew doctor` | Check the local library and the optional Kew player. |
+| `atlas kew path <directory>` | Select a local library. |
+| `atlas play "example" --json` | List matching files without starting the player. Interactive selection uses fzf. |
+| `atlas kew playlist create demo "*.mp3"` | Create an M3U8 playlist without replacing an existing one. |
+| `atlas agy -- --help` | Forward arguments to an installed Antigravity CLI with its normal permission prompts. |
+
+Put executables on PATH or in `~/.atlas/tools`. To resolve multiple installations, initialize `atlas.tools = atlas.tools or {}` in `config.lua` and set the path, for example `atlas.tools.ffmpeg = "C:/Tools/ffmpeg.exe"`. The installer does not install players or download media. `atlas kew setup` explicitly requests Kew installation through winget.
+
+Plugin preferences, recent search results and cover previews stay under `~/.atlas/plugins`. Keep INI files, caches and your project database private when sharing scripts.
 
 ## Output
 

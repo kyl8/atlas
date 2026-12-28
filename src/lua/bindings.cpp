@@ -206,9 +206,9 @@ void add_picker_background(std::vector<std::string>& values, const std::string_v
     if (style.background) values.push_back(std::string(name) + ':' + color_hex(*style.background));
 }
 
-Result<std::filesystem::path> picker_executable(Runtime& runtime) {
+Result<std::filesystem::path> lua_tool(Runtime& runtime, const std::string_view name) {
     ToolLocationOptions options;
-    if (auto configured = runtime.configured_tool("fzf")) {
+    if (auto configured = runtime.configured_tool(name)) {
         auto path = lua_path(*configured);
         if (!path) return std::unexpected(path.error());
         options.configured_path = std::move(*path);
@@ -216,8 +216,10 @@ Result<std::filesystem::path> picker_executable(Runtime& runtime) {
     if (auto directory = runtime.configured_tools_directory()) {
         auto path = lua_path(*directory);
         if (path) options.tools_directory = std::move(*path);
+    } else if (auto home = win::user_atlas_directory()) {
+        options.tools_directory = *home / L"tools";
     }
-    return locate_tool("fzf", options);
+    return locate_tool(name, options);
 }
 
 terminal::Ui& require_ui(terminal::Ui* ui) {
@@ -395,6 +397,21 @@ void Runtime::register_api() {
     atlas["completion"] = completion_api;
     completion_api.set_function("register", [this](std::string name, sol::protected_function handler) {
         register_completion_provider(std::move(name), std::move(handler));
+    });
+
+    if (auto executable = win::executable_path()) {
+        if (auto path = path_utf8(*executable)) atlas["executable"] = *path;
+    }
+    atlas.set_function("which", [this](const std::string& name, sol::this_state state) -> LuaResult {
+        sol::state_view lua(state);
+        auto path = lua_tool(*this, name);
+        if (!path) return lua_failure(lua, path.error());
+        auto value = path_utf8(*path);
+        if (!value) return lua_failure(lua, value.error());
+        return lua_success(lua, std::move(*value));
+    });
+    atlas.set_function("json_string", [](const std::string& value) {
+        return "\"" + terminal::json_escape(value) + "\"";
     });
 
     atlas.set_function("exec", [this](const std::string& executable,
@@ -806,7 +823,7 @@ void Runtime::bind_ui() {
         }
         auto items = picker_items(source_items);
         if (!items) return lua_failure(lua, items.error());
-        auto executable = picker_executable(*this);
+        auto executable = lua_tool(*this, "fzf");
         if (!executable) return lua_failure(lua, executable.error());
 
         bool multi = false;
